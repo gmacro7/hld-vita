@@ -22,6 +22,17 @@ typedef struct GLRenderer GLRenderer;
 #include <glad/glad.h>
 #endif
 
+#if defined(PLATFORM_VITA) && !defined(HLD_TEXTURE_FILTER_IMPL)
+// Lazy texture filter (gl_common.c): texture binds are tracked so texture_set_interpolation can give each page and
+// surface its filter when it is next bound instead of rebinding every texture at the toggle.
+void hldTfBindTexture(GLenum target, GLuint id);
+void hldTfActiveTexture(GLenum unit);
+void hldTfDeleteTextures(GLsizei n, const GLuint* ids);
+#define glBindTexture hldTfBindTexture
+#define glActiveTexture hldTfActiveTexture
+#define glDeleteTextures hldTfDeleteTextures
+#endif
+
 void GLCommon_beginFrame(GLRenderer* gl, int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH);
 void GLCommon_init(Renderer* renderer);
 void GLCommon_destroy(Renderer* renderer);

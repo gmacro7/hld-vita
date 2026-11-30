@@ -170,7 +170,7 @@ static __attribute__((noinline)) bool hldcWriteOnFull(VMContext* ctx, Instance* 
             RValue copy = RValue_makeIndependent(*val);
             RValue_free(slot);
             *slot = copy;
-            if (val->type == RVALUE_INT32 && val->assetRefType == ASSET_TYPE_INSTANCE) inst->mayHaveInstanceReferences = true;
+            if (val->type == RVALUE_INT32 && val->assetRefType == ASSET_TYPE_INSTANCE) Instance_noteInstanceReference(inst, site->slot);
             RValue_free(val);
             return true;
         }
@@ -197,7 +197,7 @@ static inline __attribute__((always_inline)) bool hldcWriteOn(VMContext* ctx, In
         RValue copy = RValue_makeIndependent(*val);
         RValue_free(slot);
         *slot = copy;
-        if (val->type == RVALUE_INT32 && val->assetRefType == ASSET_TYPE_INSTANCE) inst->mayHaveInstanceReferences = true;
+        if (val->type == RVALUE_INT32 && val->assetRefType == ASSET_TYPE_INSTANCE) Instance_noteInstanceReference(inst, site->slot);
         RValue_free(val);
         return true;
     }
@@ -320,6 +320,7 @@ static inline RValue hldcMul(VMContext* ctx, RValue a, RValue b) {
 }
 RValue hldcBinaryVM(VMContext* ctx, uint8_t opcode, RValue a, RValue b);
 bool hldcEnemyShadowMisses(VMContext* ctx);
+bool hldcEnemyShadowNative(VMContext* ctx);
 bool hldcFlameVentSkip(VMContext* ctx);
 // handleDiv and handleMod for numbers (the translated opword carries no integer types, so / never traps).
 // The quotient is computed out of line: under -ffast-math a constant divisor would become a reciprocal multiply.
@@ -936,6 +937,47 @@ bool hldcEnemyShadowMisses(VMContext* ctx) {
 #endif
 }
 
+// The shadow probe loop when probes do hit: each hit only calls Log() (with developer mode off: a string for a
+// show_debug_message) and counts; a platform type hit at all four points sets drawToShadowSurf = 0. The hits are
+// position_meeting's answers from the same cell candidates (hldShadowProbeHits). HLDC_SHADOW_CHECK compares them
+// with position_meeting itself.
+bool hldShadowProbeHits(Runner* runner, Instance* instance, const RValue* platforms, uint8_t hits[8]);
+bool hldcEnemyShadowNative(VMContext* ctx) {
+#if !defined(ENABLE_VM_TRACING) && !defined(ENABLE_VM_GML_PROFILER) && !defined(ENABLE_VM_OPCODE_PROFILER)
+    static int off = -1;
+    if (off < 0) off = getenv("HLD_NO_SHADOW_NATIVE") != NULL;
+    if (off || ctx != enemyShadowContext || ctx->globalScopeInstance == NULL) return hldcEnemyShadowMisses(ctx);
+    static HldcSite dev = {.ref = UINT32_MAX}, draw = {.ref = UINT32_MAX};
+    if (hldcTruthy(hldcReadScope(ctx, INSTANCE_GLOBAL, &dev, "developerMode"))) return hldcEnemyShadowMisses(ctx);
+    const RValue platforms = Instance_getSelfVar(ctx->globalScopeInstance, enemyShadowPlatforms);
+    uint8_t hits[8];
+    if (!hldShadowProbeHits(ctx->runner, ctx->currentCallFrame->self, &platforms, hits)) return hldcEnemyShadowMisses(ctx);
+#ifdef HLDC_SHADOW_CHECK
+    {
+        static unsigned checked, wrong;
+        BuiltinFunc meet = VM_findBuiltin(ctx, "position_meeting"), ldx = VM_findBuiltin(ctx, "lengthdir_x"), ldy = VM_findBuiltin(ctx, "lengthdir_y");
+        Instance* self = ctx->currentCallFrame->self;
+        for (int g = 0; g < 8; ++g) {
+            const RValue* item = GMLArray_slot(platforms.array, g);
+            for (int d = 0; d < 4; ++d) {
+                RValue a[2] = {RValue_makeReal(8.0), RValue_makeInt32(d * 90)}, b[2] = {RValue_makeReal(4.0), RValue_makeInt32(d * 90)};
+                RValue m[3] = {RValue_makeReal((GMLReal) self->x + RValue_toReal(ldx(ctx, a, 2))), RValue_makeReal((GMLReal) self->y + RValue_toReal(ldy(ctx, b, 2))), *item};
+                const bool real = RValue_toBool(meet(ctx, m, 3));
+                ++checked;
+                if (real != (((hits[g] >> d) & 1) != 0) && ++wrong <= 20) logError("HLD shadow check: type %d dir %d native %d real %d\n", g, d, (hits[g] >> d) & 1, (int) real);
+            }
+        }
+        if (checked % 6400 == 0) logInfo("HLD shadow check: %u compared, %u differences\n", checked, wrong);
+    }
+    return false;
+#endif
+    for (int g = 0; g < 8; ++g) if (hits[g] == 0xF) hldcWriteSelf(ctx, &draw, "drawToShadowSurf", hldcInt(0));
+    return true;
+#else
+    return false;
+#endif
+}
+
 RValue hldcBinaryVM(VMContext* ctx, uint8_t opcode, RValue a, RValue b) {
     stackPushTyped(ctx, a, GML_TYPE_VARIABLE);
     stackPushTyped(ctx, b, GML_TYPE_VARIABLE);
@@ -1053,14 +1095,24 @@ RValue hldcCall(VMContext* ctx, HldcCallee* callee, const char* name, RValue* ar
 
 // `with`: the VM's environment stack. hldcWithBegin returns whether the body runs for a first instance.
 
+// with_filter_source.py: hld_with_skip(kind) before an object `with` names a filter; an instance the filter proves
+// the body would do nothing for is passed over at the moment the `with` reaches it.
+int hldcPendingWithFilter;
+static uint8_t hldcWithFilterAt[64];
+bool hldWithSkips(VMContext* ctx, int kind, Instance* inst, int depth);
+void hldWithCheckFlush(VMContext* ctx, int depth);
+
 bool hldcWithBegin(VMContext* ctx, RValue targetValue) {
     HLDC_STAT(HLDC_STAT_WITH);
+    const int hldcFilter = hldcPendingWithFilter;
+    hldcPendingWithFilter = 0;
     int32_t target = RValue_toInt32(targetValue);
     if (targetValue.type == RVALUE_UNDEFINED) target = INSTANCE_NOONE;
     RValue_free(&targetValue);
     EnvFrame* frame = ctx->envDepth < VM_INLINE_ENV_FRAMES ? &ctx->inlineEnvFrames[ctx->envDepth]
                                                            : (EnvFrame*) safeMalloc(sizeof(EnvFrame));
     ctx->envDepth++;
+    if (ctx->envDepth <= 64) hldcWithFilterAt[ctx->envDepth - 1] = 0;
     frame->savedInstance = (Instance*) ctx->currentCallFrame->self;
     frame->savedOtherInstance = (Instance*) ctx->currentCallFrame->other;
     frame->instanceList = nullptr;
@@ -1080,6 +1132,20 @@ bool hldcWithBegin(VMContext* ctx, RValue targetValue) {
         if (target == INSTANCE_ALL) snapshotEnvInstances(ctx, frame, runner->instances, false);
         else if ((uint32_t) target < ctx->dataWin->objt.count) snapshotEnvInstances(ctx, frame, runner->instancesByObject[target], true);
         if (frame->instanceCount == 0) return false;
+        if (hldcFilter != 0 && ctx->envDepth <= 64) {
+            hldcWithFilterAt[ctx->envDepth - 1] = (uint8_t) hldcFilter;
+            if (hldWithSkips(ctx, hldcFilter, frame->instanceList[0], ctx->envDepth)) {
+                int32_t i = 1;  // the first instance is passed over: continue as hldcWithNext does
+                for (; i < frame->instanceCount; ++i) {
+                    Instance* next = frame->instanceList[i];
+                    if (next->active && !hldWithSkips(ctx, hldcFilter, next, ctx->envDepth)) break;
+                }
+                if (i >= frame->instanceCount) return false;  // the caller ends the with
+                frame->currentIndex = i;
+                switchToInstance(ctx, frame->instanceList[i]);
+                return true;
+            }
+        }
         switchToInstance(ctx, frame->instanceList[0]);
         return true;
     }
@@ -1095,6 +1161,10 @@ bool hldcWithBegin(VMContext* ctx, RValue targetValue) {
 
 void hldcWithEnd(VMContext* ctx) {
     EnvFrame* frame = ctx->envStack;
+    if (ctx->envDepth <= 64 && hldcWithFilterAt[ctx->envDepth - 1] != 0) {
+        hldWithCheckFlush(ctx, ctx->envDepth);
+        hldcWithFilterAt[ctx->envDepth - 1] = 0;
+    }
     restoreEnvContext(ctx, frame);
     ctx->envStack = frame->parent;
     if (frame->instanceList != nullptr && frame->instanceList != frame->inlineInstances) {
@@ -1108,10 +1178,12 @@ void hldcWithEnd(VMContext* ctx) {
 
 bool hldcWithNext(VMContext* ctx) {
     EnvFrame* frame = ctx->envStack;
+    const int filter = ctx->envDepth <= 64 ? hldcWithFilterAt[ctx->envDepth - 1] : 0;
     while (frame->currentIndex + 1 < frame->instanceCount) {
         frame->currentIndex++;
         Instance* next = frame->instanceList[frame->currentIndex];
         if (next->active) {
+            if (filter != 0 && hldWithSkips(ctx, filter, next, ctx->envDepth)) continue;
             switchToInstance(ctx, next);
             return true;
         }
@@ -1488,7 +1560,7 @@ class Emitter:
             # the state; the loop then only leaves obj at its last target and writes dead locals.
             vent = self.code_name == "gml_Object_FlameVent_Step_0" and "enemyWeaponCol" in repr(body)
             if shadow:
-                self.emit("if (!hldcEnemyShadowMisses(ctx)) {", depth)
+                self.emit("if (!hldcEnemyShadowNative(ctx)) {", depth)
                 depth += 1
             elif vent:
                 self.emit("if (!hldcFlameVentSkip(ctx)) {", depth)
@@ -1651,11 +1723,18 @@ def c_string(text):
 def translate(entries, directory, assets, variables, per_part=150, stats=False):
     """(vm.c addition, [part sources]): the runtime and name table for vm.c, and the translated functions split
     into separate translation units so they compile in parallel."""
-    shared = ("#define HLDC_STATS\n" if stats else "") + SHARED
+    shared = ("#define HLDC_STATS\n" if stats else "") + ("#define HLDC_SHADOW_CHECK\n" if os.environ.get("HLDC_SHADOW_CHECK") == "1" else "") + SHARED
     parts, current, table = [], [], []
     for number, name in enumerate(entries):
         from native_trails_source import gml_source_rewrite
-        tree = parse(gml_source_rewrite(name, (Path(directory) / f"{name}.gml").read_text()))
+        from native_scenery_loop_source import gml_source_rewrite as scenery_loop_rewrite
+        from safe_containers_source import gml_source_rewrite as safe_sweeps_rewrite
+        from with_filter_source import gml_source_rewrite as with_filter_rewrite
+        from recess_idle_source import gml_source_rewrite as recess_idle_rewrite
+        from parallax_tiles_source import gml_source_rewrite as parallax_tiles_rewrite
+        from recess_draw_source import gml_source_rewrite as recess_draw_rewrite
+        tree = parse(recess_draw_rewrite(name, parallax_tiles_rewrite(name, recess_idle_rewrite(name, with_filter_rewrite(name, safe_sweeps_rewrite(name, scenery_loop_rewrite(
+            name, gml_source_rewrite(name, (Path(directory) / f"{name}.gml").read_text()))))))))
         symbol = f"hldc_{number}"
         emitter = Emitter(name, f"HLDC_CODE({c_string(name)})", assets, variables)
         current += emitter.function(tree, symbol)

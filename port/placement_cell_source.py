@@ -20,16 +20,11 @@ static bool placeByInstanceId(Runner* runner, Instance* caller, InstanceBBox cal
     // Check the same grid membership as the original query, including empty
     // membership and clamped cells at the room edges.
     const SpatialGridRange range = query.range;
-    repeat(arrlen(other->collisionCells), index) {
-        const uint32_t cell = other->collisionCells[index];
-        const int32_t x = SpatialGrid_unpackGridX(cell), y = SpatialGrid_unpackGridY(cell);
-        if (x < range.minGridX || x > range.maxGridX || y < range.minGridY || y > range.maxGridY) continue;
-        const InstanceBBox box = Collision_computeBBox(runner, other);
-        if (!box.valid || callerBox.left >= box.right || box.left >= callerBox.right ||
-            callerBox.top >= box.bottom || box.top >= callerBox.bottom) return false;
-        return Collision_instancesOverlapPrecise(runner, caller, other, callerBox, box);
-    }
-    return false;
+    if (!SpatialGrid_rectListed(other, range)) return false;
+    const InstanceBBox box = Collision_computeBBox(runner, other);
+    if (!box.valid || callerBox.left >= box.right || box.left >= callerBox.right ||
+        callerBox.top >= box.bottom || box.top >= callerBox.bottom) return false;
+    return Collision_instancesOverlapPrecise(runner, caller, other, callerBox, box);
 }
 
 '''

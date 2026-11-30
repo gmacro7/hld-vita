@@ -87,7 +87,10 @@ static void openAudioUpdateWorker(void) {
     audioUpdateStart = sceKernelCreateSema("HldAudioUpdateStart", 0, 0, 1, NULL);
     audioUpdateDone = sceKernelCreateSema("HldAudioUpdateDone", 0, 0, 1, NULL);
     if (audioUpdateStart >= 0 && audioUpdateDone >= 0) {
-        audioUpdateWorker = sceKernelCreateThread("HldAudioUpdateWorker", runAudioUpdateWorker, 96, 0x18000, 0, 0, NULL);
+        // Core 2, with the sound loaders (which this thread preempts). Keeping the game thread off core 2 as well
+        // was measured slower (East Lab step 27.0 vs 26.5 ms), so the game thread still uses any core.
+        audioUpdateWorker = sceKernelCreateThread("HldAudioUpdateWorker", runAudioUpdateWorker, 96, 0x18000, 0,
+                                                  SCE_KERNEL_CPU_MASK_USER_2, NULL);
         if (audioUpdateWorker >= 0 && sceKernelStartThread(audioUpdateWorker, 0, NULL) >= 0) {
             logInfo("Vita audio worker active, alternating 180-frame windows\n");
             return;

@@ -33,7 +33,7 @@ def check_no_game_text(kit):
     """Every string literal of the translated scripts that reached the generated C must be absent from the kit."""
     out = ROOT / "port" / "build-out"
     generated = [p.read_bytes() for p in out.glob("hldc-part-*.c")] + [(out / "vm-portable.c").read_bytes()]
-    names = [n.strip() for n in (ROOT / "port" / "hot-entries-v5.txt").read_text().splitlines() if n.strip()]
+    names = [n.strip() for n in (ROOT / "port" / "hot-entries-v6.txt").read_text().splitlines() if n.strip()]
     literals = set()
     for name in names:
         text = (ROOT / "work" / "decompiled" / f"{name}.gml").read_text(errors="ignore")
@@ -56,7 +56,7 @@ def main():
     kit = BUILD / "kit" / name
     shutil.rmtree(kit, ignore_errors=True)
     copy(export, kit)
-    for path in ["port/hot-entries-v5.txt", "port/page_strips.h", "port/tools", "port/vm-profile",
+    for path in ["port/hot-entries-v6.txt", "port/page_strips.h", "port/tools", "port/vm-profile",
                  "deps/dependencies.json", "deps/bc3", "assets/livearea", "LICENSE", "NOTICE.md",
                  "scripts/kit_build.py", "scripts/bootstrap.py", "scripts/fetch_game.py", "scripts/prepare_game.py",
                  "scripts/install.py", "scripts/requirements.txt", "scripts/make_livearea.py",

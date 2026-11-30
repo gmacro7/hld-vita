@@ -28,22 +28,30 @@ def with_cell_retention_builtins(code):
     import os
     code = replace_once(code, "static uint32_t* placementCellRevisions;", f"""static uint32_t* placementCellRevisions;
 #define HLD_CELL_RETAIN_DEFAULT {0 if os.environ.get("HLD_CELL_RETAIN_OFF") else 1}
+#define HLD_CELL_INCREMENTAL {0 if os.environ.get("HLD_CELL_INCREMENTAL", "1") == "0" else 1}
 enum {{ PLACEMENT_CELL_CHANGES = {CHANGES} }};
-static int32_t* placementCellChanges;  // per cell, the object of each of the last changes, by revision
+static int32_t* placementCellChanges;  // per cell, the object of each of the last changes, by revision (bit 29: append)
+static const Instance** placementCellChangeInst;  // the instance of each of those changes
 static int placementCellRetain = -1;
 static unsigned placementCellKept, placementCellRebuilt;""")
-    code = replace_once(code, "    free(placementCellRevisions);", "    free(placementCellChanges);\n    placementCellChanges = nullptr;\n    free(placementCellRevisions);")
+    code = replace_once(code, "    free(placementCellRevisions);", "    free(placementCellChanges);\n    placementCellChanges = nullptr;\n    free(placementCellChangeInst);\n    placementCellChangeInst = nullptr;\n    free(placementCellRevisions);")
     code = replace_once(code, "void hldPlacementCellChanged(SpatialGrid* grid, int32_t index) {",
                         "void hldPlacementCellChanged(SpatialGrid* grid, int32_t index, const Instance* instance) {")
     anchor = "    if (++placementCellRevisions[index] == 0) invalidatePlacementCells();"
     code = replace_once(code, anchor, anchor + """
-    if (placementCellChanges != nullptr)
-        placementCellChanges[(size_t)index * PLACEMENT_CELL_CHANGES + placementCellRevisions[index] % PLACEMENT_CELL_CHANGES] =
-            instance != nullptr ? instance->objectIndex : -1;""")
+    if (placementCellChanges != nullptr) {
+        // A cell changes by an ordered removal or by appending: the instance is now its last entry only when appended.
+        Instance** hldCell = grid->grid[index];
+        const bool appended = instance != nullptr && arrlen(hldCell) > 0 && hldCell[arrlen(hldCell) - 1] == instance;
+        const size_t slot = (size_t)index * PLACEMENT_CELL_CHANGES + placementCellRevisions[index] % PLACEMENT_CELL_CHANGES;
+        placementCellChanges[slot] = instance != nullptr ? (instance->objectIndex | (appended ? 0x20000000 : 0)) : -1;
+        placementCellChangeInst[slot] = instance;
+    }""")
     anchor = "        placementCellRevisions = (uint32_t*)safeCalloc(cellCount, sizeof(*placementCellRevisions));"
     code = replace_once(code, anchor, anchor + """
         if (placementCellRetain < 0) placementCellRetain = HLD_CELL_RETAIN_DEFAULT && getenv("HLD_NO_CELL_RETAIN") == nullptr;
-        if (placementCellRetain) placementCellChanges = (int32_t*)safeMalloc(cellCount * PLACEMENT_CELL_CHANGES * sizeof(*placementCellChanges));""")
+        if (placementCellRetain) placementCellChanges = (int32_t*)safeMalloc(cellCount * PLACEMENT_CELL_CHANGES * sizeof(*placementCellChanges));
+        if (placementCellRetain) placementCellChangeInst = (const Instance**)safeMalloc(cellCount * PLACEMENT_CELL_CHANGES * sizeof(*placementCellChangeInst));""")
     # Object -> matches(target) answers per target (the object hierarchy is fixed for the data file): 0 unknown,
     # 1 no, 2 yes. Used by both the retention check and the rebuild scan in place of the parent-chain walk.
     anchor = "static Instance** placementCellTargets(Runner* runner, Instance** instances, int32_t cell, int32_t target) {"
@@ -80,9 +88,23 @@ static inline bool placementCellMatchesFast(DataWin* data, int32_t object, int32
     code = replace_once(code, anchor, """    if (entry->valid && entry->cell == cell && entry->target == target && entry->revision != revision &&
         placementCellChanges != nullptr && revision - entry->revision <= PLACEMENT_CELL_CHANGES) {
         bool kept = true;
-        for (uint32_t r = entry->revision + 1; r != revision + 1; ++r) {
-            const int32_t object = placementCellChanges[(size_t)cell * PLACEMENT_CELL_CHANGES + r % PLACEMENT_CELL_CHANGES];
-            if (object < 0 || placementCellMatchesFast(runner->dataWin, object, target)) { kept = false; break; }
+        for (uint32_t r = entry->revision + 1; kept && r != revision + 1; ++r) {
+            const size_t slot = (size_t)cell * PLACEMENT_CELL_CHANGES + r % PLACEMENT_CELL_CHANGES;
+            const int32_t coded = placementCellChanges[slot];
+            if (coded < 0) { kept = false; break; }
+            const int32_t object = coded & ~0x20000000;
+            if (!placementCellMatchesFast(runner->dataWin, object, target)) continue;
+#if HLD_CELL_INCREMENTAL
+            // The filtered list is the cell's matching entries in cell order: an append adds at its end, a removal
+            // deletes in place (an instance is listed once per cell).
+            Instance* changed = (Instance*)placementCellChangeInst[slot];
+            if (coded & 0x20000000) { arrput(entry->matches, changed); continue; }
+            bool found = false;
+            repeat(arrlen(entry->matches), k) if (entry->matches[k] == changed) { arrdel(entry->matches, k); found = true; break; }
+            if (!found) kept = false;
+#else
+            kept = false;
+#endif
         }
         if (kept) { entry->revision = revision; ++placementCellKept; } else ++placementCellRebuilt;
     }

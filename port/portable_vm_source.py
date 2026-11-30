@@ -31,6 +31,12 @@ def portable_vm_source(generated):
     if HLDC_NATIVE_SCRIPTS:
         from native_scripts_source import with_native_scripts
         generated = with_native_scripts(generated)
+        from native_scenery_loop_source import enabled as scenery_loop_enabled, with_scenery_loop_vm
+        if scenery_loop_enabled():
+            generated = with_scenery_loop_vm(generated)
+        if os.environ.get("HLDC_IDLE_STEPS", "0") == "1":
+            from idle_steps_source import with_idle_steps
+            generated = with_idle_steps(generated, checked=os.environ.get("HLDC_IDLE_CHECK") == "1")
     if HLDC_ENTRIES:
         from gml_compiler_source import with_compiled_gml
         generated = with_compiled_gml(generated, HLDC_ENTRIES)

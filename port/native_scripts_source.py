@@ -503,12 +503,12 @@ static bool hldLinkArgument(VMContext* ctx, Instance* link, RValue* argument) {
     return true;
 }
 
-static bool hldLinkedCaseIdle(VMContext* ctx, const RValue* args, int32_t argCount, RValue* result) {
-    (void) args;
-    Instance* self = hldNativeSelf;
+// The computation, without writing: CaseCheck's result for self (1 in state 2, 0 in state 0) and the linkArg it would
+// write, when this shortcut applies. Also used by recess_idle_source (a resting recessing block).
+bool hldLinkedCaseQuery(VMContext* ctx, Instance* self, int32_t* returnedOut, RValue* linkArgOut, bool* writeArgOut) {
     Instance* global = ctx->globalScopeInstance;
     Runner* runner = ctx->runner;
-    if (argCount != 0 || self == nullptr || global == nullptr || runner == nullptr || self == global ||
+    if (self == nullptr || global == nullptr || runner == nullptr || self == global ||
         self->objectIndex < 0 || (uint32_t) self->objectIndex >= ctx->dataWin->objt.count) return false;
     if (hldCaseVars.context != ctx) {
         hldCaseVars.context = ctx;
@@ -619,9 +619,22 @@ static bool hldLinkedCaseIdle(VMContext* ctx, const RValue* args, int32_t argCou
     // State 0 keeps its state when the result differs from caseCheck; state 2 when it matches.
     const bool same = hldCompare(ctx, returned, check) == 0;
     if (on ? !same : same) return false;
+    *returnedOut = on ? 1 : 0;
+    *linkArgOut = linkArgument;
+    *writeArgOut = writeArgument;
+    return true;
+}
+
+static bool hldLinkedCaseIdle(VMContext* ctx, const RValue* args, int32_t argCount, RValue* result) {
+    (void) args;
+    Instance* self = hldNativeSelf;
+    int32_t returned;
+    RValue linkArgument;
+    bool writeArgument;
+    if (argCount != 0 || !hldLinkedCaseQuery(ctx, self, &returned, &linkArgument, &writeArgument)) return false;
     Instance_setSelfVar(self, hldCaseVars.usesCase, RValue_makeReal(1.0));
     if (writeArgument) Instance_setSelfVar(self, hldCaseVars.linkArg, RValue_makeIndependent(linkArgument));
-    *result = hldScriptResult(RValue_makeInt32(on ? 1 : 0));
+    *result = hldScriptResult(RValue_makeInt32(returned));
     return true;
 }
 

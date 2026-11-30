@@ -68,7 +68,7 @@ static bool streamFillBuffer(SoundInstance* inst, ALuint buf) {
     const uint64_t total = hldT3 - hldT0;
     sumTotal += total; sumLoop += hldT2 - hldT1; sumFill += hldAudioFillNanos; streamsSeen += hldStreams;
     ++updates;
-    if (total > 20000000u) {
+    if (total > 40000000u) {
         ++slow;
         logInfo("HLD audio slow total_ms=%.2f group_ms=%.2f loop_ms=%.2f fill_ms=%.2f fills=%u fill_max_ms=%.2f "
                 "start_ms=%.2f starts=%d active=%u streams=%u\\n", total * 1e-6, (hldT1 - hldT0) * 1e-6,

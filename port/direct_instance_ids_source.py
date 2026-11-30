@@ -1,4 +1,11 @@
-"""Accelerate the current room's exact-ID lookups with an indexed pointer table."""
+"""Accelerate the current room's exact-ID lookups with an indexed pointer table.
+
+The table is indexed by the id modulo its size (it used to cover only the first 16384 ids: instance ids only grow, and
+after a while of play, or a room restart, every live id lay beyond it and each lookup fell back to the hash map, about
+1,200 a frame in East Lab). A slot holds the instance last stored with an id that maps to it; a lookup uses it only when
+that instance has the id asked for, and otherwise asks the hash map, which stays complete. A removal clears the slot
+only when it still holds that instance; every removal happens before the instance is freed.
+"""
 
 import re
 
@@ -12,14 +19,15 @@ extern Instance* hldDirectIds[HLD_DIRECT_ID_COUNT];
 extern unsigned hldDirectIdHits, hldDirectIdFallbacks;
 
 static inline Instance* hldLookupInstanceId(Runner* runner, uint32_t id) {
-    const uint32_t index = id - INSTANCE_ID_BASE;
-    if (runner == hldDirectIdOwner && index < HLD_DIRECT_ID_COUNT) {
-        Instance* result = hldDirectIds[index];
+    if (runner == hldDirectIdOwner) {
+        Instance* result = hldDirectIds[id & (HLD_DIRECT_ID_COUNT - 1)];
+        if (result != NULL && result->instanceId == id) {
 #ifdef HLD_VERIFY_DIRECT_IDS
-        require(result == hmget(runner->instancesById, id));
+            require(result == hmget(runner->instancesById, id));
 #endif
-        ++hldDirectIdHits;
-        return result;
+            ++hldDirectIdHits;
+            return result;
+        }
     }
     ++hldDirectIdFallbacks;
     return hmget(runner->instancesById, id);
@@ -47,8 +55,10 @@ Instance* hldDirectIds[HLD_DIRECT_ID_COUNT];
 unsigned hldDirectIdHits, hldDirectIdFallbacks;
 
 static inline void mirrorInstanceId(Runner* runner, uint32_t id, Instance* value) {
-    const uint32_t index = id - INSTANCE_ID_BASE;
-    if (runner == hldDirectIdOwner && index < HLD_DIRECT_ID_COUNT) hldDirectIds[index] = value;
+    if (runner != hldDirectIdOwner) return;
+    Instance** slot = &hldDirectIds[id & (HLD_DIRECT_ID_COUNT - 1)];
+    if (value != NULL) *slot = value;
+    else if (*slot != NULL && (*slot)->instanceId == id) *slot = NULL;  // still this id's instance (not yet freed)
 }
 
 static inline void storeInstanceId(Runner* runner, uint32_t id, Instance* value) {

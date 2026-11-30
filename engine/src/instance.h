@@ -21,8 +21,26 @@ typedef struct {
 } InstanceBBox;
 
 struct Instance {
-    uint32_t instanceId;
+    // Hot fields first. The runner's per-instance passes (previous position, animation, motion), event dispatch and
+    // every variable read touch these each frame for every instance; together they fill the first cache lines
+    // instead of being spread over five. Field order has no other meaning (all code uses the names).
+    bool active, sequenceControlled, visible, destroyed;
     int32_t objectIndex;
+    float x, y;
+    float xprevious, yprevious;
+    float hspeed, vspeed;
+    float friction, gravity;
+    int32_t spriteIndex;
+    float imageSpeed;
+    float imageIndex; // Even though textureCount is unsigned, games CAN set the image_index to negative values
+    int32_t pathIndex;           // -1 = no path active
+    float pathPosition;           // 0.0-1.0
+    float pathPositionPrevious;
+    // Per-instance self variable storage (sparse open-addressed hashmap, keyed by varID).
+    IntRValueHashMap selfVars;
+    uint32_t instanceId;
+    GMLReal depth; // GMS1 can use fractions for ordering objects at nearby Y positions. (Read for every drawable each frame.)
+
     int32_t roomIndex;
     // Reference count for GML structs (objectIndex == STRUCT_OBJECT_INDEX mode). Unused for game-object instances.
     // The runner's structInstances registry holds an implicit +1 ref while the struct is registered, so a refCount of 1 means "only the registry references this"; the per-frame sweep (Runner_sweepDeadStructs) decRefs those to free them. RValues with ownsReference=true on RVALUE_STRUCT contribute one ref each.
@@ -37,16 +55,19 @@ struct Instance {
     // Static inheritance: a static struct's parent static struct or nullptr.
     // The member-read fallback walks this chain so a child instance resolves fields declared static on a parent constructor.
     struct Instance* staticParent;
-    float x, y;
-    float xprevious, yprevious;
     float xstart, ystart;
-    bool persistent, solid, active, destroyed, visible, createEventFired, outsideRoom, spatialGridDirty, mouseOver;
+    bool persistent, solid, createEventFired, outsideRoom, spatialGridDirty, mouseOver;
     // Used to track which alarms are set without looping through the entire alarm array
     uint16_t activeAlarmMask;
     bool cleanupEventFired;
-    bool sequenceControlled;
     // Only scalar assignments can put a tagged instance ID in selfVars.
     bool mayHaveInstanceReferences;
+    // Where those references were written (Instance_noteInstanceReference), so a destroy checks these slots instead
+    // of every variable of every instance; overflow means "scan them all". Index in the referencing-instance list.
+    bool hldRefSlotOverflow;
+    uint8_t hldRefSlotCount;
+    uint16_t hldRefSlots[6];
+    int32_t hldRefListIndex;
     int32_t maskIndex; // collision mask sprite override (-1 = use spriteIndex)
     int32_t* collisionCells; // Used to track where we are
     uint32_t lastCollisionQueryId;
@@ -61,31 +82,19 @@ struct Instance {
     uint64_t collisionDispatchEpoch;
     bool collisionDispatchHasBounds;
 
-    // Per-instance self variable storage (sparse open-addressed hashmap, keyed by varID).
-    IntRValueHashMap selfVars;
-
     // Built-in instance properties
-    int32_t spriteIndex;
-    float imageSpeed;
-    float imageIndex; // Even though textureCount is unsigned, games CAN set the image_index to negative values
     float imageXscale, imageYscale, imageAlpha;
     GMLReal imageAngle;
     uint32_t imageBlend;
-    GMLReal depth; // GMS1 can use fractions for ordering objects at nearby Y positions.
     int32_t layer;
 
     // Motion properties
     float speed, direction;
-    float hspeed, vspeed;
-    float friction;
-    float gravity, gravityDirection;
+    float gravityDirection;
     struct PhysicsBody* physicsBody;
     float physicsContact[5]; // point count, first point x/y, normal x/y
 
     // Path following state
-    int32_t pathIndex;           // -1 = no path active
-    float pathPosition;           // 0.0-1.0
-    float pathPositionPrevious;
     float pathSpeed;
     float pathScale;              // default 1.0
     float pathOrientation;        // degrees, default 0.0
@@ -123,6 +132,12 @@ static inline RValue Instance_getSelfVar(Instance* inst, int32_t varID) {
     return IntRValueHashMap_get(&inst->selfVars, varID);
 }
 
+// A tagged instance ID was stored in selfVars slot `slot` of inst (sets mayHaveInstanceReferences).
+void Instance_noteInstanceReference(Instance* inst, int32_t slot);
+// Instances that may hold instance references (the referencing-instance list).
+Instance** Instance_referencingInstances(int32_t* count);
+void Instance_forgetReferences(Instance* inst);
+
 // Set a self variable by varID. Frees the old value if present (decRefs owned arrays).
 // Always takes an independent reference with RValue_makeIndependent.
 // The caller retains ownership of their original `val` and remains responsible for freeing it (via RValue_free) when done.
@@ -134,7 +149,8 @@ static inline void Instance_setSelfVar(Instance* inst, int32_t varID, RValue val
     RValue_free(pointerToSlot);
     *pointerToSlot = independentVal;
     if (val.type == RVALUE_INT32 && val.assetRefType == ASSET_TYPE_INSTANCE) {
-        inst->mayHaveInstanceReferences = true;
+        const IntRValueEntry* entry = (const IntRValueEntry*) ((const char*) pointerToSlot - offsetof(IntRValueEntry, value));
+        Instance_noteInstanceReference(inst, (int32_t) (entry - inst->selfVars.entries));
     }
 }
 

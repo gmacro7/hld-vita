@@ -78,6 +78,8 @@ def game_files():
     files = [(p, p.relative_to(game).as_posix()) for p in sorted(game.rglob("*"))
              if p.is_file() and p.suffix.lower() in GAME_FILES]
     files += [(vita / "textures.bin", "textures.bin")]
+    if (vita / "room-sounds.txt").is_file():
+        files += [(vita / "room-sounds.txt", "room-sounds.txt")]
     files += [(p, f"pagez/{p.name}") for p in sorted((vita / "pagez").glob("*.hlz"))]
     empty = ROOT / "build" / ".empty"
     empty.parent.mkdir(exist_ok=True)

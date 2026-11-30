@@ -768,7 +768,7 @@ elif options.runtime_refinements:
     elif options.focused_step_profile:
         directory, version = "arm-focused-step-profile", "02.71"
     elif options.stream_slot_obstacles:
-        directory, version = os.environ.get("HLDC_DIR", "arm-hldc"), "02.86"
+        directory, version = os.environ.get("HLDC_DIR", "arm-hldc"), "02.87"
     elif options.stream_line_mask_tiles:
         directory, version = "arm-stream-line-mask-tiles", "02.77"
     elif options.obstacle_line_buckets:
@@ -1125,12 +1125,44 @@ def compile_source(name, edit):
     snapshot = proof / "native-platform-baseline.c"
     code = snapshot.read_text() if name == "vita/native_platform.c" and snapshot.exists() else path.read_text()
     code = edit(code)
+    if os.environ.get("HLDC_RENDER_THREAD") == "1":
+        # Renderer vtable on the graphics worker (renderer_thread_source.py; runtime marker renderer-thread).
+        if name == "gl/gl_renderer.c":
+            from renderer_thread_source import generate as render_thread_code, ENTRY_POINTS
+            # Entry points other code calls with runner->renderer (the proxy): the originals become *Impl and get
+            # wrappers that drain the worker and run them on the real renderer.
+            for decl in ENTRY_POINTS:
+                fname = decl.split("(")[0].split()[-1]
+                code = code.replace(decl, decl.replace(fname + "(", fname + "Impl("))
+            code += render_thread_code()
+        elif name == "loop.c":
+            code = replace_once(code, "        platformInitFunctions(runner);\n",
+                                "        platformInitFunctions(runner);\n        { extern Renderer* hldRendererProxyInstall(Runner*, Renderer*); "
+                                "renderer = hldRendererProxyInstall(runner, renderer); }\n")
+            code = replace_once(code, "                hldBeginVitaGraphics();\n",
+                                "                { extern bool hldRendererProxyActive; if (!hldRendererProxyActive) hldBeginVitaGraphics(); }\n")
+            code = replace_once(code, "            hldReportVitaGraphics(runner->frameCount);\n",
+                                "            hldReportVitaGraphics(runner->frameCount);\n"
+                                "            { extern void hldReportRendererThread(int); hldReportRendererThread(runner->frameCount); }\n")
+            anchor = "            uint64_t swapStart = nowNanos();"
+            code = replace_once(code, anchor, "            { extern void hldRendererThreadEndFrame(void); hldRendererThreadEndFrame(); }\n" + anchor)
+        elif name == "vita/native_platform.c":
+            anchor = "void hldDrainVitaGraphicsForCall(unsigned reason) {\n    if (sceKernelGetThreadId() != swapMain || insideGraphicsDrain) return;\n"
+            code = replace_once(code, "static void swapNow(void) {", "static void swapNow(void) {\n    { extern void hldRendererThreadTail(void); hldRendererThreadTail(); }")
+            # The post-swap capture reads pixels through a GL fence; the renderer queue is already empty there and waiting
+            # for the swap from inside its own completion would deadlock.
+            code = replace_once(code, "        displayQueueNanos = finalSceneNanos = 0;\n    }\n    captureVitaFrame();\n}",
+                                "        displayQueueNanos = finalSceneNanos = 0;\n    }\n    { extern volatile bool hldRendererInSwapReport; hldRendererInSwapReport = true; captureVitaFrame(); hldRendererInSwapReport = false; }\n}")
+            code = replace_once(code, anchor, anchor + "    { extern bool hldRendererThreadPending(void); extern void hldRendererThreadDrain(void);\n"
+                                "      if (reason < GRAPHICS_FENCE_COUNT && hldRendererThreadPending()) ++graphicsFenceReasons[reason].calls;\n"
+                                "      hldRendererThreadDrain(); }\n")
     if options.direct_instance_ids:
         if name == "runner.c":
-            code = with_direct_id_runner(code, launch_flag="hldDirectInstanceIdsEnabled")
+            code = with_direct_id_runner(code, launch_flag="hldDirectInstanceIdsEnabled",
+                                         verify=os.environ.get("HLDC_DIRECT_ID_VERIFY") == "1")
         elif name in ("vm.c", "vm_builtins.c", "spatial_grid.c"):
             include = '#include "utils.h"' if name == "spatial_grid.c" else '#include "stb_ds.h"'
-            code = with_direct_id_lookups(code, include)
+            code = with_direct_id_lookups(code, include, verify=os.environ.get("HLDC_DIRECT_ID_VERIFY") == "1")
     if options.shared_instance_fields and name in shared_field_transforms:
         code = shared_field_transforms[name](code)
     if options.grid_mask_memo and name == "runner.c":
@@ -1196,15 +1228,73 @@ def compile_source(name, edit):
             code = with_present_hitch_profile(code)
     if (options.stream_placement or os.environ.get("HLDC_STEP_SAMPLE_ALL") == "1") and name == "runner.c":
         code = with_step_event_profile(code)
+    if os.environ.get("HLDC_NEAR_REST", "1") == "0" and name == "runner.c":
+        code = "#define HLD_NO_NEAR_REST\n" + code
+    if os.environ.get("HLDC_PLATFORM_CHECK") == "1" and name == "runner.c":
+        code = "#define HLD_PLATFORM_CHECK\n" + code
+    if os.environ.get("HLDC_REF_CHECK") == "1" and name == "runner.c":
+        code = "#define HLD_CHECK_INSTANCE_REFERENCES\n" + code
+    if os.environ.get("HLDC_RUNNER_PHASES") == "1" and name == "runner.c":
+        from runner_phase_source import with_runner_phases
+        code = with_runner_phases(code)
+    if os.environ.get("HLDC_MEMTEST") == "1" and name == "vita/main.c":
+        from memtest_source import with_memtest
+        code = with_memtest(code)
+    if os.environ.get("HLDC_RENDER_PROFILE") == "1" and name == "gl/gl_renderer.c":
+        from renderer_profile_source import with_renderer_profile
+        code = with_renderer_profile(code, (source / "renderer.h").read_text())
+    if os.environ.get("HLDC_FAR_REST", "1") == "1" and name == "runner.c":
+        from far_rest_source import with_far_rest
+        code = with_far_rest(code)
+        from frog_rest_source import enabled as frog_rest_enabled, with_frog_rest
+        if frog_rest_enabled():
+            code = with_frog_rest(code)
+    if os.environ.get("HLDC_REST_TEST") == "1" and name == "runner.c":
+        from rest_test_source import with_rest_test
+        code = with_rest_test(code)
     if os.environ.get("HLDC_CHURN_PROFILE") == "1" and name == "runner.c":
         from churn_profile_source import with_churn_profile
         code = with_churn_profile(code)
     if HLDC_NATIVE_ONLY and name == "loop.c":
         from native_only_source import with_native_only_loop
         code = with_native_only_loop(code)
+    if HLDC_TRANSLATE and name == "runner.c" and os.environ.get("HLDC_GRID_MIN", "2048") != "0":
+        # HLD's levels come from .lvl files: the room asset is small (Bog: 1024x768) but LevelBoundary sizes the level
+        # up to 2048x2048 at runtime. A grid sized from the asset clamped everything beyond it into its last row and
+        # column (one Bog cell held 645 instances). Size the grid for the largest level.
+        least = int(os.environ.get("HLDC_GRID_MIN", "2048"))
+        code = replace_once(code, "    runner->spatialGrid = SpatialGrid_create(room->width, room->height);",
+                            f"    runner->spatialGrid = SpatialGrid_create(room->width > {least}u ? room->width : {least}u, room->height > {least}u ? room->height : {least}u);")
     if HLDC_TRANSLATE and name == "spatial_grid.c":
         from cell_retention_source import with_cell_retention_grid
         code = with_cell_retention_grid(code)
+        if os.environ.get("HLDC_GRID_TAIL_REMOVE", "1") == "1":
+            # An instance is listed at most once per cell, so where the search starts does not change which entry is
+            # removed. Moving instances were appended at their last sync: search from the end (Bog cells hold ~600).
+            code = replace_once(code, "        for (int32_t j = 0; j < cellLen; j++) {\n            if (cell[j] == instance) {",
+                                "        for (int32_t j = cellLen - 1; j >= 0; j--) {\n            if (cell[j] == instance) {")
+        if os.environ.get("HLDC_SYNC_PROF") == "1":  # diagnostic: where SpatialGrid_syncGrid spends its time
+            code = replace_once(code, "        // Remove from old cells\n        SpatialGrid_removeInstance(grid, instance);\n\n        InstanceBBox bbox = Collision_computeBBox(runner, instance);\n",
+                "        uint64_t nowNanos(void); extern uint64_t hldSyncRemoveNs, hldSyncBoxNs, hldSyncAddNs; extern unsigned hldSyncScan, hldSyncCells, hldSyncN; "
+                "const uint64_t hs0 = nowNanos(); repeat(arrlen(instance->collisionCells), hc) { ++hldSyncCells; hldSyncScan += (unsigned) arrlen(grid->grid[SpatialGrid_cellIndex(grid, SpatialGrid_unpackGridX(instance->collisionCells[hc]), SpatialGrid_unpackGridY(instance->collisionCells[hc]))]); } ++hldSyncN;\n"
+                "        SpatialGrid_removeInstance(grid, instance);\n        const uint64_t hs1 = nowNanos();\n"
+                "        InstanceBBox bbox = Collision_computeBBox(runner, instance);\n        const uint64_t hs2 = nowNanos(); hldSyncRemoveNs += hs1 - hs0; hldSyncBoxNs += hs2 - hs1;\n")
+            code = replace_once(code, "        // And that's it for now!\n", "        hldSyncAddNs += nowNanos() - hs2;\n")
+            code += r"""
+uint64_t hldSyncRemoveNs, hldSyncBoxNs, hldSyncAddNs; unsigned hldSyncScan, hldSyncCells, hldSyncN;
+void hldSyncReport(int frame) {
+    static int last = -1; if (last < 0) last = frame; if (frame - last < 300) return; const double n = frame - last; last = frame;
+    logInfo("HLDSYNC frame=%d n=%.1f remove_ms=%.3f box_ms=%.3f add_ms=%.3f cells=%.1f scanned=%.1f\n", frame, hldSyncN / n,
+            hldSyncRemoveNs / 1e6 / n, hldSyncBoxNs / 1e6 / n, hldSyncAddNs / 1e6 / n, hldSyncCells / n, hldSyncScan / n);
+    hldSyncRemoveNs = hldSyncBoxNs = hldSyncAddNs = 0; hldSyncScan = hldSyncCells = hldSyncN = 0;
+}
+"""
+            code = replace_once(code, "void SpatialGrid_syncGrid(Runner* runner, SpatialGrid* grid) {\n", "void hldSyncReport(int frame);\nvoid SpatialGrid_syncGrid(Runner* runner, SpatialGrid* grid) {\n    hldSyncReport(runner->frameCount);\n"
+                "    if (runner->frameCount == 600 || runner->frameCount == 601) { static bool done; if (!done) { done = true; int32_t best = -1; size_t bestLen = 0, big = 0;\n"
+                "        for (int32_t c = 0; c < (int32_t) (grid->gridWidth * grid->gridHeight); ++c) { const size_t n = arrlen(grid->grid[c]); if (n >= 100) ++big; if (n > bestLen) { bestLen = n; best = c; } }\n"
+                "        logInfo(\"HLDCELL grid=%ux%u cells>=100: %u biggest=%d len=%u\\n\", grid->gridWidth, grid->gridHeight, (unsigned) big, best, (unsigned) bestLen);\n"
+                "        if (best >= 0) { int32_t counts[2048] = {0}; Instance** cell = grid->grid[best]; for (size_t k = 0; k < bestLen; ++k) if (cell[k]->objectIndex >= 0 && cell[k]->objectIndex < 2048) ++counts[cell[k]->objectIndex];\n"
+                "            for (int32_t o = 0; o < 2048 && (uint32_t) o < runner->dataWin->objt.count; ++o) if (counts[o] >= 5) logInfo(\"HLDCELL obj=%s n=%d\\n\", runner->dataWin->objt.objects[o].name, counts[o]); } } }\n")
     if HLDC_TRANSLATE and name == "vm_builtins.c":
         from engine_speedups_source import with_engine_speedups_builtins
         code = with_engine_speedups_builtins(code)
@@ -1447,9 +1537,80 @@ void hldLogMemoryHeadroom(void) {
         # Bullet trails as plain records instead of imageFade instances (native_trails_source; marker native-trails).
         from native_trails_source import with_native_trails_runner, with_native_trails_builtins
         code = with_native_trails_runner(code) if name == "runner.c" else with_native_trails_builtins(code)
+    if HLDC_TRANSLATE and name == "vm_builtins.c":
+        # SCREEN's Scenery pass as one native loop (native_scenery_loop_source).
+        from native_scenery_loop_source import enabled as scenery_loop_enabled, with_scenery_loop_builtins
+        if scenery_loop_enabled():
+            code = with_scenery_loop_builtins(code)
+        from recess_idle_source import enabled as recess_idle_enabled, with_recess_idle_builtins
+        if recess_idle_enabled():
+            code = with_recess_idle_builtins(code)
+        if os.environ.get("HLDC_CELLRECT_CHECK") == "1":
+            code = "#define HLD_CELLRECT_CHECK\n" + code
+        # Per platform type, the shadow probe points position_meeting would hit (gml_translate hldcEnemyShadowNative).
+        anchor = "\n// Misc stubs"
+        code = replace_once(code, anchor, r"""
+bool hldShadowProbeHits(Runner* runner, Instance* instance, const RValue* platforms, uint8_t hits[8]) {
+    if (sizeof(enemyShadowTargets) / sizeof(*enemyShadowTargets) != 8) return false;
+    unsigned groups = 0;
+    if (!hldShadowProbeGroups(runner, instance, platforms, &groups)) return false;  // checks the list and single cells, syncs
+    memset(hits, 0, 8);
+    if (groups == 0) return true;
+    SpatialGrid* grid = runner->spatialGrid;
+    repeat(ENEMY_SHADOW_POINTS, p) {
+        GMLReal px = (GMLReal)instance->x + shadowProbeDX[p], py = (GMLReal)instance->y + shadowProbeDY[p];
+        if (runner->collisionCompatibilityMode) { px = compatRoundCoord(px); py = compatRoundCoord(py); }
+        const SpatialGridRange range = SpatialGrid_computeCellRange(grid, px, py, px, py);
+        const int32_t cellIndex = SpatialGrid_cellIndex(grid, range.minGridX, range.minGridY);
+        Instance** cell = grid->grid[cellIndex];
+        if (arrlen(cell) == 0) continue;
+        Instance** candidates = placementCellTargets(runner, cell, cellIndex, ENEMY_SHADOW_TARGETS);
+        repeat(arrlen(candidates), k) {
+            Instance* other = candidates[k];
+            if (!other->active || !Collision_pointInsideInstanceBox(runner, other, px, py)) continue;
+            Sprite* spr = Collision_getSprite(runner->dataWin, other);
+            if (Collision_hasFrameMasks(spr) && !Collision_pointInInstance(spr, other, px, py)) continue;
+            repeat(8, g) if (placementObjectMatches(runner->dataWin, other->objectIndex, enemyShadowTargets[g])) hits[g] |= (uint8_t) (1u << p);
+        }
+    }
+    return true;
+}
+""" + anchor)
+        from recess_draw_source import enabled as recess_draw_enabled, with_recess_draw_builtins
+        if recess_draw_enabled():
+            code = with_recess_draw_builtins(code)
+        from parallax_tiles_source import enabled as parallax_tiles_enabled, with_parallax_tiles_builtins
+        if parallax_tiles_enabled():
+            code = with_parallax_tiles_builtins(code)
+        from with_filter_source import with_filter_builtins
+        code = with_filter_builtins(code)  # always: the translated runtime calls its hooks
+        from safe_containers_source import enabled as safe_sweeps_enabled, with_safe_containers_builtins
+        if safe_sweeps_enabled():
+            code = with_safe_containers_builtins(code)
     if HLDC_TRANSLATE and name == "runner.c":
         from ambient_loop_cache_source import with_room_sound_hook
         code = with_room_sound_hook(code)
+    if name == "gl/gl_renderer.c" and "#define glBindTexture hldRecord_glBindTexture" in code:
+        # The graphics command recorder renames GL calls after the includes; texture binds then go through the lazy
+        # texture filter (gl_common.c), which calls the recorder itself.
+        at = code.index("#define glBindTexture hldRecord_glBindTexture")
+        end = code.index("\n", at)
+        while code[end + 1:].startswith("#define gl"):
+            end = code.index("\n", end + 1)
+        code = (code[:end + 1] + "#undef glBindTexture\n#define glBindTexture hldTfBindTexture\n#undef glActiveTexture\n"
+                "#define glActiveTexture hldTfActiveTexture\n#undef glDeleteTextures\n#define glDeleteTextures hldTfDeleteTextures\n"
+                + code[end + 1:])
+    if name in ("runner.c", "vm_builtins.c"):
+        # Last, after every transform that adds a structural change (drawable_incremental_source).
+        from drawable_incremental_source import enabled as incremental_drawables, with_incremental_drawables_runner, \
+            with_incremental_drawables_builtins
+        if incremental_drawables():
+            code = (with_incremental_drawables_runner if name == "runner.c" else with_incremental_drawables_builtins)(code)
+    if os.environ.get("HLD_TITLE_ID", "HLDV00001") != "HLDVMTEST":
+        # The test harness's marker files share ux0:data/hld-vm with the player's app: a run cut short can leave them
+        # behind, and the player's app then replayed recorded input over the player's save. Only the test app reads them.
+        for marker in ("input-replay.txt", "input-replay.bin", "test-load-save", "fight.txt", "test-room.txt", "capture-burst"):
+            code = code.replace("ux0:data/hld-vm/" + marker, "ux0:data/hld-vm/main-" + marker).replace("/" + marker + "\"", "/main-" + marker + "\"")
     dst.write_text(code)
     argv = shlex.split(next(line for line in commands if " -c " in line and line.endswith(str(path))))
     obj = dst.with_suffix(".obj")
@@ -1516,6 +1677,12 @@ void hldLogMemoryHeadroom(void) {
                     # After translation, as on the Mac: native scripts register for direct translated calls.
                     from native_scripts_source import with_native_scripts
                     generated = with_native_scripts(generated)
+                    from native_scenery_loop_source import enabled as scenery_loop_enabled, with_scenery_loop_vm
+                    if scenery_loop_enabled():
+                        generated = with_scenery_loop_vm(generated)
+                    if os.environ.get("HLDC_IDLE_STEPS", "0") == "1":
+                        from idle_steps_source import with_idle_steps
+                        generated = with_idle_steps(generated, checked=os.environ.get("HLDC_IDLE_CHECK") == "1")
                 if HLDC_ENTRIES:
                     from gml_compiler_source import with_compiled_gml
                     generated = with_compiled_gml(generated, HLDC_ENTRIES)
@@ -1658,6 +1825,13 @@ def platform(code):
     code = replace_once(code, "#include <stdio.h>",
                         '#include <stdio.h>\n#include <stdlib.h>\n#include <runner.h>\n#include "vita/boot_progress.h"')
     swap_worker = (proof / "swap-worker.inc").read_text()
+    # Marker swap-core1: the display/graphics-drain worker stays on core 1, off the audio worker's core 2.
+    swap_worker = replace_once(swap_worker,
+        '        swapWorker = sceKernelCreateThread("HldSwapWorker", runSwapWorker, 96, 0x8000, 0, 0, NULL);\n',
+        '        swapWorker = sceKernelCreateThread("HldSwapWorker", runSwapWorker, 96, 0x8000, 0, 0, NULL);\n'
+        '        { FILE* core = fopen("ux0:data/hld-vm/swap-core1", "r");\n'
+        '          if (core != NULL) { fclose(core); if (swapWorker >= 0) logInfo("Vita swap worker on core 1 result=%d\\n", '
+        'sceKernelChangeThreadCpuAffinityMask(swapWorker, SCE_KERNEL_CPU_MASK_USER_1)); } }\n')
     if options.playable:
         swap_worker = replace_once(swap_worker, '''    FILE* flag = fopen("ux0:data/hld-vm/async-present-ab", "r");
     if (flag == NULL) return;
@@ -1708,6 +1882,11 @@ def platform(code):
                                         "Vita audio worker active, alternating CPU affinity every 180 frames")
         code = replace_once(code, 'static bool rearHealPressed(void) {',
                             audio_worker + '\nstatic bool rearHealPressed(void) {')
+        if HLDC_TRANSLATE and options.deferred_audio and os.environ.get("HLDC_SILENT_STREAMS", "1") == "1" and \
+                os.environ.get("HLDC_ASYNC_STREAMS", "1") == "1":
+            from stream_ahead_source import enabled as stream_ahead_enabled, with_stream_ahead_worker
+            if stream_ahead_enabled():
+                code = with_stream_ahead_worker(code)
         code = replace_once(code, '    openSwapWorker();', '    openSwapWorker();\n    openAudioUpdateWorker();')
         code = replace_once(code, 'void platformExit(void) {\n    closeSwapWorker();',
                             'void platformExit(void) {\n    closeAudioUpdateWorker();\n    closeSwapWorker();')
@@ -1785,6 +1964,21 @@ void platformSwapBuffers(void) {
         code = with_sprite_worker(code)
     if options.graphics_commands:
         code = with_sprite_worker(code).replace("native-sprite-worker", "native-graphics-commands")
+        if os.environ.get("HLDC_THREAD_CLOCKS") == "1":  # diagnostic: CPU ms per frame of main, graphics and audio workers
+            code = replace_once(code, "void hldReportAudioUpdate(int frame) {\n", """void hldReportAudioUpdate(int frame) {
+    {
+        static SceUID mainThread = -1; static uint64_t lastMain, lastSwap, lastAudio;
+        if (mainThread < 0) mainThread = sceKernelGetThreadId();
+        if (frame > 0 && frame % 90 == 0) {
+            SceKernelThreadInfo a = {.size = sizeof(a)}, b = {.size = sizeof(b)}, c = {.size = sizeof(c)};
+            const uint64_t m = sceKernelGetThreadInfo(mainThread, &a) >= 0 ? a.runClocks : 0;
+            const uint64_t s = swapWorker >= 0 && sceKernelGetThreadInfo(swapWorker, &b) >= 0 ? b.runClocks : 0;
+            const uint64_t u = audioUpdateWorker >= 0 && sceKernelGetThreadInfo(audioUpdateWorker, &c) >= 0 ? c.runClocks : 0;
+            logInfo("HLDTHREADS frame=%d main_ms=%.2f gfx_ms=%.2f audio_ms=%.2f\\n", frame, (m - lastMain) / 90e3, (s - lastSwap) / 90e3, (u - lastAudio) / 90e3);
+            lastMain = m; lastSwap = s; lastAudio = u;
+        }
+    }
+""")
         if options.graphics_stream:
             code = with_graphics_stream_lifecycle(code)
         if options.graphics_render_tail:
@@ -1799,12 +1993,15 @@ void platformSwapBuffers(void) {
         start = "static void pollVitaGamepad(RunnerGamepadState* pads) {"
         code = replace_once(code, start, (proof / "vita-test-route.inc").read_text() + "\n" + start)
         connected = "    bool connected = sceCtrlPeekBufferPositive(0, &pad, 1) > 0;"
-        code = replace_once(code, connected, connected + "\n    const bool replay = applyTestRoute(&pad);\n"
+        code = replace_once(code, connected, connected + "\n    const bool replay = applyInputReplay(&pad) || applyTestRoute(&pad);\n"
                             "    connected |= replay;")
+        code = replace_once(code, "    for (int i = 0; i < GP_BUTTON_COUNT; ++i) {\n        bool down = connected && (buttons & masks[i]) != 0;",
+                            "    recordInput(connected, buttons, &pad);\n"
+                            "    for (int i = 0; i < GP_BUTTON_COUNT; ++i) {\n        bool down = connected && (buttons & masks[i]) != 0;")
         code = replace_once(code, "if (connected && rearHealPressed())",
                             "if (connected && !replay && rearHealPressed())")
         active = "    activeRunner = runner;"
-        code = replace_once(code, active, active + "\n    loadTestRoute();")
+        code = replace_once(code, active, active + "\n    loadTestRoute();\n    loadInputReplay();")
     if HLDC_TRANSLATE:
         # Vita controls: the handheld has no L1/R1 (its shoulders are the triggers), so D-pad left/right are the
         # controller's L1/R1 everywhere: heal / special in play, page switching on the map and inventory. The game
@@ -3181,6 +3378,47 @@ void hldReportQuietShadowLog(int frame) {
             return with_collision_queries(code, compare=True, reject_bounds=True)
         return with_collision_queries(code, compare=True) if options.collision_query else code
 
+    def coll_prof(code):  # HLDC_COLL_PROF=1 diagnostic: time grid sync and precise overlaps in collision builtins
+        if "hldProfSync" in code:
+            return code
+        import re as _re
+        first = _re.search(r"^static RValue builtin_[a-z_0-9]+\(VMContext\* ctx", code, _re.M).start()
+        code = code[:first] + ("uint64_t nowNanos(void); static uint64_t hldProfSyncNs, hldProfPreciseNs; static unsigned hldProfSyncCalls, hldProfSyncDirty, hldProfPreciseCalls, hldProfPreciseScan; "
+            "static void hldProfReport(Runner* r) { static int last = -1; if (last < 0) last = r->frameCount; if (r->frameCount - last < 300) return; const double n = r->frameCount - last; last = r->frameCount; "
+            "logInfo(\"HLDCOLL frame=%d sync_ms=%.3f syncs=%.1f dirty=%.1f precise_ms=%.3f precise=%.1f scans=%.1f\\n\", r->frameCount, hldProfSyncNs / 1e6 / n, hldProfSyncCalls / n, hldProfSyncDirty / n, hldProfPreciseNs / 1e6 / n, hldProfPreciseCalls / n, hldProfPreciseScan / n); "
+            "hldProfSyncNs = hldProfPreciseNs = 0; hldProfSyncCalls = hldProfSyncDirty = hldProfPreciseCalls = hldProfPreciseScan = 0; } "
+            "static void hldProfSync(Runner* r, SpatialGrid* g) { (void) g; hldProfReport(r); const unsigned d = (unsigned) arrlen(r->spatialGrid->dirtyInstances); if (d == 0) return; const uint64_t t = nowNanos(); (SpatialGrid_syncGrid)(r, r->spatialGrid); hldProfSyncNs += nowNanos() - t; ++hldProfSyncCalls; hldProfSyncDirty += d; } "
+            "static bool hldProfPrecise(Runner* r, Instance* a, Instance* b, InstanceBBox ba, InstanceBBox bb) { const uint64_t t = nowNanos(); Sprite* sa = Collision_getSprite(r->dataWin, a); Sprite* sb = Collision_getSprite(r->dataWin, b); "
+            "if (sa != nullptr && sb != nullptr && (Collision_hasFrameMasks(sa) || Collision_hasFrameMasks(sb))) ++hldProfPreciseScan; const bool hit = (Collision_instancesOverlapPrecise)(r, a, b, ba, bb); hldProfPreciseNs += nowNanos() - t; ++hldProfPreciseCalls; return hit; }\n#define SpatialGrid_syncGrid(r, g) hldProfSync(r, g)\n#define Collision_instancesOverlapPrecise(...) hldProfPrecise(__VA_ARGS__)\n") + code[first:]
+        # Per (builtin, target object) query timing.
+        names = [("place_meeting", 2), ("collision_rectangle", 4), ("collision_line", 4), ("collision_point", 2),
+                 ("collision_circle", 3), ("instance_place", 2), ("instance_position", 2), ("position_meeting", 2)]
+        anchor = '    VM_registerBuiltin(ctx, "place_meeting", builtin_place_meeting);'
+        at = code.index(anchor)
+        fstart = max(code.rfind("\nvoid ", 0, at), code.rfind("\nstatic void ", 0, at)) + 1
+        wraps = ["static struct { BuiltinFunc fn; int arg; const char* name; } hldCpOrig[8];",
+                 "static uint64_t hldCpNs[8][2048]; static uint32_t hldCpN[8][2048];",
+                 "static void hldCpReport(VMContext* ctx) { static int last = -1; const int f = ctx->runner->frameCount; if (last < 0) last = f; if (f - last < 300) return; const double n = f - last; last = f;",
+                 "    for (int rank = 0; rank < 25; ++rank) { int bk = -1, bt = -1; uint64_t most = 0; for (int k = 0; k < 8; ++k) for (int t = 0; t < 2048; ++t) if (hldCpNs[k][t] > most) { most = hldCpNs[k][t]; bk = k; bt = t; }",
+                 "        if (bk < 0) break; const char* on = bt == 2047 ? \"(id/other)\" : ((uint32_t) bt < ctx->dataWin->objt.count ? ctx->dataWin->objt.objects[bt].name : \"?\");",
+                 "        logInfo(\"HLDCQ frame=%d %s %s ms=%.3f calls=%.1f us=%.1f\\n\", f, hldCpOrig[bk].name, on, most / 1e6 / n, hldCpN[bk][bt] / n, most / 1e3 / (hldCpN[bk][bt] ? hldCpN[bk][bt] : 1)); hldCpNs[bk][bt] = 0; }",
+                 "    memset(hldCpNs, 0, sizeof hldCpNs); memset(hldCpN, 0, sizeof hldCpN); }"]
+        for k, (nm, arg) in enumerate(names):
+            wraps.append(f"static RValue hldCpWrap{k}(VMContext* ctx, RValue* args, int32_t argCount) {{ const int32_t t = argCount > {arg} ? RValue_toInt32(args[{arg}]) : -1; const int ti = t >= 0 && t < 2047 ? t : 2047; "
+                         f"const uint64_t s0 = nowNanos(); RValue r = hldCpOrig[{k}].fn(ctx, args, argCount); hldCpNs[{k}][ti] += nowNanos() - s0; ++hldCpN[{k}][ti]; hldCpReport(ctx); return r; }}")
+        code = code[:fstart] + "\n".join(wraps) + "\n" + code[fstart:]
+        install = " ".join(f'hldCpOrig[{k}].fn = builtin_{nm}; hldCpOrig[{k}].arg = {arg}; hldCpOrig[{k}].name = "{nm}"; shput(ctx->builtinMap, (char*) "{nm}", hldCpWrap{k});'
+                           for k, (nm, arg) in enumerate(names))
+        last = '    VM_registerBuiltin(ctx, "position_meeting", builtin_position_meeting);'
+        code = replace_once(code, last, last + " " + install)
+        code = replace_once(code, "static void hldCpReport(VMContext* ctx) { static int last = -1; const int f = ctx->runner->frameCount; if (last < 0) last = f; if (f - last < 300) return; const double n = f - last; last = f;",
+                            "void hldLineCellReport(int frame); static void hldCpReport(VMContext* ctx) { static int last = -1; const int f = ctx->runner->frameCount; if (last < 0) last = f; if (f - last < 300) return; const double n = f - last; last = f; hldLineCellReport(f);")
+        return code
+
+    if os.environ.get("HLDC_COLL_PROF") == "1":
+        _prepare_builtins = prepare_builtins
+        prepare_builtins = lambda code: coll_prof(_prepare_builtins(code))
+
     def prepare_vm(code):
         code = with_packed_literals(with_fast_vm_values(code), math=True,
                                     variables=options.combined_perf, branches=options.combined_perf,
@@ -3350,6 +3588,17 @@ void hldReportQuietShadowLog(int frame) {
                 if os.environ.get("HLDC_AMBIENT_LOOP_CACHE", "1") == "1":
                     from ambient_loop_cache_source import with_ambient_loop_cache
                     code = with_ambient_loop_cache(code)
+                if os.environ.get("HLDC_SILENT_STREAMS", "1") == "1":
+                    from silent_stream_source import with_silent_stream_dormancy
+                    code = with_silent_stream_dormancy(code)
+                    if os.environ.get("HLDC_ASYNC_STREAMS", "1") == "1":
+                        from async_stream_source import with_async_streams
+                        code = with_async_streams(code)
+            if HLDC_TRANSLATE and os.environ.get("HLDC_SILENT_STREAMS", "1") == "1" and \
+                    os.environ.get("HLDC_ASYNC_STREAMS", "1") == "1":
+                from stream_ahead_source import enabled as stream_ahead_enabled, with_stream_ahead
+                if stream_ahead_enabled():
+                    code = with_stream_ahead(code)
             if os.environ.get("HLDC_AUDIO_PROFILE") == "1":
                 from audio_update_profile_source import with_audio_update_profile
                 code = with_audio_update_profile(code)
@@ -3424,6 +3673,10 @@ void hldReportQuietShadowLog(int frame) {
             if HLDC_TRANSLATE or os.environ.get("HLDC_MEMLOG"):
                 from engine_speedups_source import with_texture_flush_renderer
                 code = with_texture_flush_renderer(code)
+                from page_strip_lazy_source import with_lazy_page_strips, with_foreground_page_reads
+                if os.environ.get("HLDC_LAZY_STRIPS") == "1":  # off: per-strip reads cost ~100 ms each on the card
+                    code = with_lazy_page_strips(code)
+                code = with_foreground_page_reads(code)
             if options.retained_sprite_program:
                 code = with_retained_sprite_program(code)
             if options.sprite_worker:

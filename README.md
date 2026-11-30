@@ -136,8 +136,8 @@ What each step does:
    - the VitaSDK softfp snapshot and its library layer
    - the UndertaleModTool CLI
    - vitaGL
-2. **`prepare_game.py`** finds or downloads the 2016 build and links it as `work/game`. It decompiles the 428
-   scripts the port translates (`port/hot-entries-v5.txt`) into `work/decompiled/`, working on a temporary copy of
+2. **`prepare_game.py`** finds or downloads the 2016 build and links it as `work/game`. It decompiles the 576
+   scripts the port translates (`port/hot-entries-v6.txt`) into `work/decompiled/`, working on a temporary copy of
    `data.win`. It repacks the texture pages into `work/vita/textures.bin` and `work/vita/pagez/`.
 3. **`build.py`** configures and builds the engine, then runs `port/build-hldc-vita.py`. That applies the port's
    engine changes, translates the decompiled scripts to C and links the app.
@@ -164,7 +164,7 @@ The title ID is `HLDV00001`; set `HLD_TITLE_ID` before building to change it.
   - save, file and directory I/O tuned for the Vita's memory card
   - native C versions of a few of the game's hottest scripts
 - **`port/gml_translate.py`** translates GameMaker bytecode, through its decompiled form, into C that calls the
-  runner directly, for the scripts listed in `port/hot-entries-v5.txt`. Everything else runs on the interpreter.
+  runner directly, for the scripts listed in `port/hot-entries-v6.txt`. Everything else runs on the interpreter.
 - **The interpreter's compiler profile** (`port/vm-profile/vm.gcda`) was recorded on a PS Vita over four routes, so
   GCC can lay out its hottest paths. It is keyed to relative paths, so it applies to every build, from source or from
   the kit.

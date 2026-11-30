@@ -1,3 +1,4 @@
+#define HLD_TEXTURE_FILTER_IMPL
 #include "gl_common.h"
 #include "gl_wrappers.h"
 
@@ -15,6 +16,75 @@
 #include "ps3_textures.h"
 #elif PLATFORM_VITA
 #include "vita_textures.h"
+#endif
+
+#ifdef PLATFORM_VITA
+// ===[ Lazy texture filter ]===
+// texture_set_interpolation used to bind every loaded page and surface and set its filter (East Lab toggles it twice
+// a frame: ~0.5 ms). Now the toggle records which textures it would have set (exactly that set) and each gets the
+// filter when it is next bound; textures bound at the toggle (they may be sampled without another bind) get it at
+// once. A texture's filter is therefore the same as before whenever it is sampled.
+enum { HLD_TF_IDS = 16384, HLD_TF_UNITS = 32 };
+static uint32_t hldTfEligible[HLD_TF_IDS], hldTfApplied[HLD_TF_IDS];
+static uint32_t hldTfEpoch;
+static bool hldTfFilter;
+static GLuint hldTfBound[HLD_TF_UNITS];
+static GLenum hldTfUnit = GL_TEXTURE0;
+
+void hldTfBindTexture(GLenum target, GLuint id) {
+    glBindTexture(target, id);
+    if (target != GL_TEXTURE_2D) return;
+    const uint32_t unit = (uint32_t) (hldTfUnit - GL_TEXTURE0);
+    if (unit < HLD_TF_UNITS) hldTfBound[unit] = id;
+    if (id != 0 && id < HLD_TF_IDS && hldTfEpoch != 0 && hldTfEligible[id] == hldTfEpoch && hldTfApplied[id] != hldTfEpoch) {
+        GLCommon_applyTexFilter(hldTfFilter);
+        hldTfApplied[id] = hldTfEpoch;
+    }
+}
+
+void hldTfActiveTexture(GLenum unit) {
+    glActiveTexture(unit);
+    hldTfUnit = unit;
+}
+
+void hldTfDeleteTextures(GLsizei n, const GLuint* ids) {
+    for (GLsizei i = 0; ids != NULL && i < n; ++i) {
+        if (ids[i] < HLD_TF_IDS) hldTfEligible[ids[i]] = hldTfApplied[ids[i]] = 0;
+        for (int u = 0; u < HLD_TF_UNITS; ++u) if (hldTfBound[u] == ids[i]) hldTfBound[u] = 0;  // GL unbinds deleted textures
+    }
+    glDeleteTextures(n, ids);
+}
+
+// True when the toggle was handled lazily; false: the caller does the complete pass.
+static bool hldTfToggle(GLRenderer* gl, bool enable) {
+    if (++hldTfEpoch == 0) hldTfEpoch = 1;  // a new epoch also invalidates marks of earlier lazy toggles
+    for (uint32_t i = 0; i < gl->textureCount; i++)
+        if (gl->textureLoaded[i] && gl->glTextures[i] && gl->glTextures[i] >= HLD_TF_IDS) return false;
+    for (uint32_t i = 0; i < gl->surfaceCount; i++)
+        if (gl->surfaceTexture[i] && gl->surfaceTexture[i] >= HLD_TF_IDS) return false;
+    hldTfFilter = enable;
+    for (uint32_t i = 0; i < gl->textureCount; i++)
+        if (gl->textureLoaded[i] && gl->glTextures[i]) hldTfEligible[gl->glTextures[i]] = hldTfEpoch;
+    for (uint32_t i = 0; i < gl->surfaceCount; i++)
+        if (gl->surfaceTexture[i]) hldTfEligible[gl->surfaceTexture[i]] = hldTfEpoch;
+    for (int u = 0; u < HLD_TF_UNITS; ++u) {
+        const GLuint id = hldTfBound[u];
+        if (id == 0 || id >= HLD_TF_IDS || hldTfEligible[id] != hldTfEpoch) continue;
+        const GLenum active = hldTfUnit;
+        if (active != (GLenum) (GL_TEXTURE0 + u)) glActiveTexture(GL_TEXTURE0 + u);
+        GLCommon_applyTexFilter(enable);
+        hldTfApplied[id] = hldTfEpoch;
+        if (active != (GLenum) (GL_TEXTURE0 + u)) glActiveTexture(active);
+    }
+    return true;
+}
+
+#undef glBindTexture
+#undef glActiveTexture
+#undef glDeleteTextures
+#define glBindTexture hldTfBindTexture
+#define glActiveTexture hldTfActiveTexture
+#define glDeleteTextures hldTfDeleteTextures
 #endif
 
 void GLCommon_beginFrame(GLRenderer* gl,  int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH) {
@@ -147,6 +217,9 @@ void GLCommon_setTexFilter(Renderer* renderer, bool enable) {
     if (renderer->texFilter == enable) return;
     GLRenderer* gl = (GLRenderer*) renderer;
     renderer->texFilter = enable;
+#ifdef PLATFORM_VITA
+    if (hldTfToggle(gl, enable)) return;
+#endif
 
     GLint previousBinding;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousBinding);

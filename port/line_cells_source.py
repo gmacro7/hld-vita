@@ -17,7 +17,7 @@ from runtime_verification_source import replace_once
 LINE_CELLS = r"""
 
 // ===[ Line cells ]===
-enum { HLD_CELL = 64, HLD_CELL_SPAN_LIMIT = 256, HLD_CELL_DIRTY_LIMIT = 64 };
+enum { HLD_CELL = 64, HLD_CELL_SPAN_LIMIT = 4096, HLD_CELL_DIRTY_LIMIT = 64 };
 typedef struct {
     const LineChunks* cache;   // the line-chunk cache this index was built with (same source/count/grid)
     Instance** source;
@@ -39,6 +39,15 @@ typedef struct {
     unsigned builds, uses, visited;
 } HldLineCells;
 static HldLineCells hldLineCells[LINE_CHUNK_BUCKETS];
+void hldLineCellReport(int frame) {  // HLDC_COLL_PROF diagnostics: candidates per line-cell query
+    for (unsigned b = 0; b < LINE_CHUNK_BUCKETS; ++b) {
+        HldLineCells* c = &hldLineCells[b];
+        if (c->uses == 0) continue;
+        logInfo("HLDCQCELLS frame=%d bucket=%u uses=%u avg_candidates=%.1f count=%u always=%u dirty=%u cols=%d rows=%d\n", frame,
+                b, c->uses, (double) c->visited / c->uses, (unsigned) c->count, c->alwaysCount, c->dirtyCount, c->cols, c->rows);
+        c->uses = c->visited = 0;
+    }
+}
 
 static void hldLineCellsFree(HldLineCells* cells) {
     free(cells->cellStart); free(cells->cellItems); free(cells->always); free(cells->ordinalOf);

@@ -8,12 +8,23 @@
 
 #include "stb_ds.h"
 #include "utils.h"
+#ifdef PLATFORM_VITA
+#include <malloc.h>
+#endif
 #include "int_rvalue_hashmap.h"
 
 Instance* Instance_create(uint32_t instanceId, int32_t objectIndex, GMLReal x, GMLReal y) {
+#ifdef PLATFORM_VITA
+    // Cache-line aligned, so the hot fields at the start of the struct share as few lines as possible.
+    Instance* inst = (Instance *)memalign(32, sizeof(Instance));
+    if (inst == nullptr) inst = (Instance *)safeCalloc(1, sizeof(Instance));
+    else memset(inst, 0, sizeof(Instance));
+#else
     Instance* inst = (Instance *)safeCalloc(1, sizeof(Instance));
+#endif
     inst->instanceId = instanceId;
     inst->objectIndex = objectIndex;
+    inst->hldRefListIndex = -1;
     inst->roomIndex = -1;
     inst->refCount = 0;
     inst->pinned = false;
@@ -93,12 +104,49 @@ void Instance_freeContents(Instance* instance) {
     // Free owned strings and decRef owned arrays in selfVars hashmap, then release the entries buffer.
     IntRValueHashMap_freeAllValues(&instance->selfVars);
     instance->mayHaveInstanceReferences = false;
+    Instance_forgetReferences(instance);
     arrfree(instance->collisionCells);
     instance->collisionCells = nullptr;
 }
 
+// ===[ Referencing-instance list ]===
+static Instance** hldReferencing;
+
+void Instance_noteInstanceReference(Instance* inst, int32_t slot) {
+    if (!inst->mayHaveInstanceReferences) inst->mayHaveInstanceReferences = true;
+    if (inst->hldRefListIndex < 0) {
+        inst->hldRefListIndex = (int32_t) arrlen(hldReferencing);
+        arrput(hldReferencing, inst);
+    }
+    if (inst->hldRefSlotOverflow) return;
+    if (slot < 0 || slot > UINT16_MAX) { inst->hldRefSlotOverflow = true; return; }
+    for (int i = 0; i < inst->hldRefSlotCount; ++i) if (inst->hldRefSlots[i] == (uint16_t) slot) return;
+    if (inst->hldRefSlotCount < 6) inst->hldRefSlots[inst->hldRefSlotCount++] = (uint16_t) slot;
+    else inst->hldRefSlotOverflow = true;
+}
+
+Instance** Instance_referencingInstances(int32_t* count) {
+    *count = (int32_t) arrlen(hldReferencing);
+    return hldReferencing;
+}
+
+// Leaves the list (swap-remove); its slots and flag are reset.
+void Instance_forgetReferences(Instance* inst) {
+    const int32_t at = inst->hldRefListIndex;
+    if (at >= 0 && at < (int32_t) arrlen(hldReferencing) && hldReferencing[at] == inst) {
+        Instance* last = hldReferencing[arrlen(hldReferencing) - 1];
+        hldReferencing[at] = last;
+        last->hldRefListIndex = at;
+        arrsetlen(hldReferencing, arrlen(hldReferencing) - 1);
+    }
+    inst->hldRefListIndex = -1;
+    inst->hldRefSlotCount = 0;
+    inst->hldRefSlotOverflow = false;
+}
+
 void Instance_free(Instance* instance) {
     if (instance == nullptr) return;
+    Instance_forgetReferences(instance);
 
     Instance_freeContents(instance);
     free(instance);

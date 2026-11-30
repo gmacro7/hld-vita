@@ -595,6 +595,18 @@ static void launchHldTestRoom(Runner* runner, HldTestRoom test) {
 
     VM_executeCodeIgnoreInvalidCodeIndices(vm, vm->codeIndexByName[wipe].value,
         screen, nullptr, CODE_NOT_RELATED_TO_EVENTS, -1, -1, nullptr, 0);
+    // Marker test-load-save: load the test profile's save after the wipe, as the title menu's Continue does
+    // (WipeData then LoadData), so the room starts with that save's progress.
+    { FILE* loadSave = fopen("ux0:data/hld-vm/test-load-save", "r");
+      ptrdiff_t load = shgeti(vm->codeIndexByName, "gml_Script_LoadData");
+      if (loadSave != NULL) {
+          fclose(loadSave);
+          if (load >= 0) {
+              VM_executeCodeIgnoreInvalidCodeIndices(vm, vm->codeIndexByName[load].value,
+                  screen, nullptr, CODE_NOT_RELATED_TO_EVENTS, -1, -1, nullptr, 0);
+              logInfo("HLD test launch: loaded the test profile's save\n");
+          }
+      } }
     bool opening = strcmp(test.room, "rm_IN_01_brokenshallows") == 0;
     Instance_setSelfVar(vm->globalScopeInstance, VM_getOrAllocateVarID(vm, "gamePause"), RValue_makeInt32(0));
     Instance_setSelfVar(vm->globalScopeInstance, VM_getOrAllocateVarID(vm, "charStartingState"),

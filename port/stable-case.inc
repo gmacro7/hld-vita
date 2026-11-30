@@ -212,3 +212,13 @@ static bool tryStableCase(VMContext* ctx, Instance* inst, RValue* result) {
     result->gmlStackType = GML_TYPE_VARIABLE;
     return true;
 }
+
+// Whether this shortcut would answer CaseCheck() for inst now (it then writes usesCaseChecking = 1.0), and its result.
+// Used by recess_idle_source (a resting recessing block).
+bool hldStableCaseQuery(VMContext* ctx, Instance* inst, int32_t* returned) {
+    if (ctx != stableCases.context || stableCases.code == nullptr) return false;
+    RValue result;
+    if (!tryStableCase(ctx, inst, &result)) return false;
+    *returned = result.int32;
+    return true;
+}

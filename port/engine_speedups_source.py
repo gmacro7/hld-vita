@@ -1214,6 +1214,18 @@ def with_texture_flush_renderer(code):
         code = replace_once(code, start, start + "    uint64_t nowNanos(void); const uint64_t hldPageStart = nowNanos();\n")
         code = replace_once(code, done, '    logInfo("GL: Loaded TXTR page %u (%dx%d)%s ms=%.1f frame=%d\\n", pageId, w, h, directUpload ? " streamed" : "", '
                             '(nowNanos() - hldPageStart) * 1e-6, gl->base.runner != NULL ? gl->base.runner->frameCount : -1);')
+    if os.environ.get("HLDC_QUAD_CULL", "1") == "1":
+        # A quad entirely outside clip space on one side draws no pixels: every game vertex shader is the standard
+        # gl_Position = gm_Matrices[MATRIX_WORLD_VIEW_PROJECTION] * in_Position, and the projection in effect when a
+        # quad is queued is the one it is drawn with (projection changes flush first). Skip queuing those quads.
+        head = "    GLModernRenderer* modernGl = (GLModernRenderer*) gl;\n\n    flushIfNeededAndSetActiveState(gl, BATCHTYPE_QUAD, texId);\n"
+        code = replace_once(code, head, "    GLModernRenderer* modernGl = (GLModernRenderer*) gl;\n"
+            "    { const Matrix4f* hm = &gl->base.gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION]; if (Matrix4f_isAffine2D(hm)) { "
+            "float cx[4], cy[4]; Matrix4f_transformPoint(hm, x0, y0, &cx[0], &cy[0]); Matrix4f_transformPoint(hm, x1, y1, &cx[1], &cy[1]); "
+            "Matrix4f_transformPoint(hm, x2, y2, &cx[2], &cy[2]); Matrix4f_transformPoint(hm, x3, y3, &cx[3], &cy[3]); "
+            "if ((cx[0] < -1 && cx[1] < -1 && cx[2] < -1 && cx[3] < -1) || (cx[0] > 1 && cx[1] > 1 && cx[2] > 1 && cx[3] > 1) || "
+            "(cy[0] < -1 && cy[1] < -1 && cy[2] < -1 && cy[3] < -1) || (cy[0] > 1 && cy[1] > 1 && cy[2] > 1 && cy[3] > 1)) return; } }\n"
+            "\n    flushIfNeededAndSetActiveState(gl, BATCHTYPE_QUAD, texId);\n")
     if os.environ.get("HLDC_DRAWSTATS") == "1":
         # Diagnostic: batches and quads per frame, and how long the GPU still needs after the frame is submitted.
         code = replace_once(code, "    int32_t indexCount = modernGl->batchCount * INDICES_PER_QUAD;\n",
@@ -1223,6 +1235,13 @@ def with_texture_flush_renderer(code):
                             "#ifdef PLATFORM_VITA\n    int32_t frame = renderer->runner->frameCount; hldDrawFrameEnd(frame);\n")
         code = replace_once(code, "static void glEndFrameEnd(Renderer* renderer) {",
                             "static void hldDrawFrameEnd(int32_t frame);\nstatic void glEndFrameEnd(Renderer* renderer) {")
+        quad = "    flushIfNeededAndSetActiveState(gl, BATCHTYPE_QUAD, texId);\n\n    GlVertex* verts = gl->vertexData + modernGl->batchCount * VERTICES_PER_QUAD;\n    uint8_t ca = floatToUnormByte(alpha);\n"
+        if code.count(quad) == 1:
+            code = code.replace(quad, "    { extern unsigned hldDrawOffview, hldDrawOffviewShader; const Matrix4f* hm = &gl->base.gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION]; "
+                "float cx[4], cy[4]; Matrix4f_transformPoint(hm, x0, y0, &cx[0], &cy[0]); Matrix4f_transformPoint(hm, x1, y1, &cx[1], &cy[1]); "
+                "Matrix4f_transformPoint(hm, x2, y2, &cx[2], &cy[2]); Matrix4f_transformPoint(hm, x3, y3, &cx[3], &cy[3]); "
+                "bool l = true, r = true, t = true, b = true; for (int k = 0; k < 4; ++k) { l = l && cx[k] < -1; r = r && cx[k] > 1; t = t && cy[k] < -1; b = b && cy[k] > 1; } "
+                "if (l || r || t || b) { if (gl->base.currentShader == -1) ++hldDrawOffview; else ++hldDrawOffviewShader; } }\n" + quad)
         code += DRAW_STATS
     txtr_load = "    DataWin_loadTxtrIfNeeded(dw, pageId);\n"
     if txtr_load in code and "static bool loadTexturePage(GLRenderer* gl, uint32_t pageId) {" in code:
@@ -1243,7 +1262,7 @@ def with_texture_flush_renderer(code):
 
 DRAW_STATS = r"""
 uint64_t nowNanos(void);
-unsigned hldDrawFlushes, hldDrawQuads;
+unsigned hldDrawFlushes, hldDrawQuads, hldDrawOffview, hldDrawOffviewShader; static unsigned hldSumOff, hldSumOffShader;
 // sceGxm calls timed through -Wl,--wrap: where the CPU blocks on the GPU.
 uint64_t hldGxmEndNs; static uint64_t hldGxmBeginNs, hldGxmDrawNs; static unsigned hldGxmBegins;
 int __real_sceGxmBeginScene(void*, unsigned, const void*, const void*, void*, void*, const void*, const void*);
@@ -1275,13 +1294,14 @@ static void hldDrawFrameEnd(int32_t frame) {
     if (hldDrawFlushes > maxFlushes) maxFlushes = hldDrawFlushes;
     if (hldDrawQuads > maxQuads) maxQuads = hldDrawQuads;
     static unsigned sumFlushes, sumQuads;
-    sumFlushes += hldDrawFlushes; sumQuads += hldDrawQuads; ++frames;
+    sumFlushes += hldDrawFlushes; sumQuads += hldDrawQuads; ++frames; hldSumOff += hldDrawOffview; hldSumOffShader += hldDrawOffviewShader; hldDrawOffview = hldDrawOffviewShader = 0;
     hldDrawFlushes = hldDrawQuads = 0;
     if (frame % 90 == 0 && frames) {
         logInfo("HLDDRAW frame=%d batches=%.0f max=%u quads=%.0f max=%u gpu_tail_ms=%.2f max=%.2f "
-            "begin_ms=%.2f n=%.1f end_ms=%.2f draw_ms=%.2f\n", frame,
+            "begin_ms=%.2f n=%.1f end_ms=%.2f draw_ms=%.2f offview=%.1f offview_shader=%.1f\n", frame,
             (double) sumFlushes / frames, maxFlushes, (double) sumQuads / frames, maxQuads, gpuWait / frames, maxGpuWait,
-            hldGxmBeginNs * 1e-6 / frames, (double) hldGxmBegins / frames, hldGxmEndNs * 1e-6 / frames, hldGxmDrawNs * 1e-6 / frames);
+            hldGxmBeginNs * 1e-6 / frames, (double) hldGxmBegins / frames, hldGxmEndNs * 1e-6 / frames, hldGxmDrawNs * 1e-6 / frames,
+            (double) hldSumOff / frames, (double) hldSumOffShader / frames); hldSumOff = hldSumOffShader = 0;
         hldGxmBeginNs = hldGxmEndNs = hldGxmDrawNs = 0; hldGxmBegins = 0;
         frames = sumFlushes = sumQuads = maxFlushes = maxQuads = 0; gpuWait = maxGpuWait = 0;
     }

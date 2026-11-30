@@ -10,6 +10,7 @@ Everything made here comes from your own game files and stays in work/ (git-igno
   work/game          -> a link to your game folder (nothing is copied)
   work/decompiled/   -> the game scripts the port translates to C, decompiled from your data.win
   work/vita/textures.bin, work/vita/pagez/  -> the texture pages repacked for the Vita
+  work/vita/room-sounds.txt               -> which sound effects each room can play (loaded ahead of time)
 
 Your game folder and data.win are only read. The decompiler needs one header field changed to open this 2016
 data.win, so it works on a temporary copy that is deleted afterwards.
@@ -67,8 +68,22 @@ def link_game(folder):
 
 
 def decompile(data):
-    out = WORK / "decompiled"
-    names = [n.strip() for n in (ROOT / "port" / "hot-entries-v5.txt").read_text().splitlines() if n.strip()]
+    """The scripts the port translates to C (port/hot-entries-v6.txt) -> work/decompiled/."""
+    names = [n.strip() for n in (ROOT / "port" / "hot-entries-v6.txt").read_text().splitlines() if n.strip()]
+    run_decompiler(data, names, ROOT / "port" / "hot-entries-v6.txt", WORK / "decompiled", "scripts decompiled")
+
+
+def decompile_all(data):
+    """Every code entry -> work/decompiled-all/, read by the room sound analysis (make_room_sounds.py)."""
+    sys.path.insert(0, str(ROOT / "port" / "tools"))
+    from make_room_sounds import code_names
+    names = code_names(data)
+    listing = WORK / "all-code.txt"
+    listing.write_text("\n".join(names) + "\n")
+    run_decompiler(data, names, listing, WORK / "decompiled-all", "scripts read for sounds", allow_failures=True)
+
+
+def run_decompiler(data, names, listing, out, label, allow_failures=False):
     if out.is_dir() and all((out / f"{n}.gml").is_file() for n in names):
         print(f"Decompiled scripts already present ({len(names)}).")
         return
@@ -83,12 +98,12 @@ def decompile(data):
             assert struct.unpack("<I", stream.read(4))[0] == 1250
             stream.seek(72)
             stream.write(struct.pack("<I", 1773))
-        environment = dict(os.environ, HLD_DECOMPILE_LIST=str(ROOT / "port" / "hot-entries-v5.txt"),
+        environment = dict(os.environ, HLD_DECOMPILE_LIST=str(listing),
                            HLD_DECOMPILE_OUT=str(out), DOTNET_CLI_TELEMETRY_OPTOUT="1")
         from progress import Bar
-        bar = Bar(len(names), "scripts decompiled")
+        bar = Bar(len(names), label)
         done = 0
-        with (WORK / "decompile.log").open("w", encoding="utf-8", errors="replace") as log:
+        with (WORK / "decompile.log").open("a" if allow_failures else "w", encoding="utf-8", errors="replace") as log:
             process = subprocess.Popen([str(exe(DEPS / "utmt" / "UndertaleModCli")), "load", str(copy), "-s",
                                         str(ROOT / "port" / "tools" / "decompile_list.csx")], env=environment,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -102,9 +117,9 @@ def decompile(data):
         bar.finish(False)
         result = process
     missing = [n for n in names if not (out / f"{n}.gml").is_file()]
-    if result.returncode != 0 or missing:
+    if result.returncode != 0 or (missing and not allow_failures):
         raise SystemExit(f"Decompiling failed ({len(missing)} scripts missing); see work/decompile.log.")
-    print(f"Decompiled {len(names)} scripts into work/decompiled/.")
+    print(f"Decompiled {len(names) - len(missing)} scripts into {out.relative_to(ROOT).as_posix()}/.")
 
 
 def textures(data):
@@ -131,6 +146,17 @@ def vita_icons(data):
                    check=True)
 
 
+def room_sounds(data):
+    """Which sound effects each room can play (work/vita/room-sounds.txt), so the Vita loads them ahead of time."""
+    table = WORK / "vita" / "room-sounds.txt"
+    if table.is_file() and table.stat().st_mtime >= data.stat().st_mtime:
+        return
+    decompile_all(data)
+    table.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([str(PYTHON), str(ROOT / "port" / "tools" / "make_room_sounds.py"), str(data),
+                    str(WORK / "decompiled-all"), str(WORK / "game"), str(table)], check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("game", type=Path, nargs="?", help="the folder with the 2016 data.win (found or downloaded "
@@ -150,6 +176,7 @@ def main():
     decompile(data)
     textures(data)
     vita_icons(data)
+    room_sounds(data)
     print("Game files prepared. Next: python3 scripts/build.py")
 
 

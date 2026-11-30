@@ -2980,11 +2980,14 @@ const char* Runner_getProgramDirectory(Runner* runner) {
     return runner->programDirectory;
 }
 
-static void clearDestroyedInstanceReferences(Runner* runner, Instance* destroyedInst) {
-    repeat(arrlen(runner->instances), i) {
-        Instance* inst = runner->instances[i];
-        if (inst == nullptr || !inst->mayHaveInstanceReferences || !inst->active || inst->destroyed) continue;
-        bool hasReferences = false;
+// Every instance in the room holding a tagged reference to the destroyed instance gets noone instead. Only the
+// instances that stored such a reference are visited (the referencing-instance list), and in each only the slots
+// where they stored one (or every variable after more than six), with the same result as scanning them all.
+static void clearReferencesIn(Instance* inst, const Instance* destroyedInst) {
+    bool hasReferences = false;
+    if (inst->hldRefSlotOverflow) {
+        inst->hldRefSlotCount = 0;
+        inst->hldRefSlotOverflow = false;
         repeat(inst->selfVars.capacity, slotIndex) {
             IntRValueEntry* entry = &inst->selfVars.entries[slotIndex];
             if (entry->key == INT_RVALUE_HASHMAP_EMPTY_KEY) continue;
@@ -2994,10 +2997,71 @@ static void clearDestroyedInstanceReferences(Runner* runner, Instance* destroyed
                 *value = RValue_makeInt32(INSTANCE_NOONE);
             } else {
                 hasReferences = true;
+                if (inst->hldRefSlotCount < 6) inst->hldRefSlots[inst->hldRefSlotCount++] = (uint16_t) slotIndex;
+                else inst->hldRefSlotOverflow = true;
             }
         }
-        inst->mayHaveInstanceReferences = hasReferences;
+    } else {
+        int kept = 0;
+        for (int i = 0; i < inst->hldRefSlotCount; ++i) {
+            const uint32_t slotIndex = inst->hldRefSlots[i];
+            if (slotIndex >= inst->selfVars.capacity) continue;
+            IntRValueEntry* entry = &inst->selfVars.entries[slotIndex];
+            if (entry->key == INT_RVALUE_HASHMAP_EMPTY_KEY) continue;
+            RValue* value = &entry->value;
+            if (value->type != RVALUE_INT32 || value->assetRefType != ASSET_TYPE_INSTANCE) continue;
+            if ((uint32_t)value->int32 == destroyedInst->instanceId) {
+                *value = RValue_makeInt32(INSTANCE_NOONE);
+            } else {
+                hasReferences = true;
+                inst->hldRefSlots[kept++] = (uint16_t) slotIndex;
+            }
+        }
+        inst->hldRefSlotCount = (uint8_t) kept;
     }
+    inst->mayHaveInstanceReferences = hasReferences;
+}
+
+static void clearDestroyedInstanceReferences(Runner* runner, Instance* destroyedInst) {
+#ifdef HLD_CHECK_INSTANCE_REFERENCES
+    // Checking build: the original scan (of the instances flagged before this pass) must find nothing left to clear.
+    static unsigned checks, missed;
+    Instance** flagged = nullptr;
+    repeat(arrlen(runner->instances), i) {
+        Instance* inst = runner->instances[i];
+        if (inst != nullptr && inst->mayHaveInstanceReferences && inst->active && !inst->destroyed) arrput(flagged, inst);
+    }
+#endif
+    int32_t count;
+    Instance** list = Instance_referencingInstances(&count);
+    for (int32_t i = count - 1; i >= 0; --i) {
+        if (i >= (int32_t) arrlen(list)) continue;
+        Instance* inst = list[i];
+        // The rooms' instances only (as the scan of runner->instances): no structs, not the global scope.
+        if (inst == nullptr || inst->objectIndex == STRUCT_OBJECT_INDEX || inst == runner->vmContext->globalScopeInstance) continue;
+        if (!inst->mayHaveInstanceReferences || !inst->active || inst->destroyed) continue;
+        clearReferencesIn(inst, destroyedInst);
+        if (!inst->mayHaveInstanceReferences) Instance_forgetReferences(inst);
+        list = Instance_referencingInstances(&count);
+    }
+#ifdef HLD_CHECK_INSTANCE_REFERENCES
+    repeat(arrlen(flagged), i) {
+        Instance* inst = flagged[i];
+        repeat(inst->selfVars.capacity, slotIndex) {
+            IntRValueEntry* entry = &inst->selfVars.entries[slotIndex];
+            if (entry->key == INT_RVALUE_HASHMAP_EMPTY_KEY) continue;
+            RValue* value = &entry->value;
+            if (value->type == RVALUE_INT32 && value->assetRefType == ASSET_TYPE_INSTANCE &&
+                (uint32_t) value->int32 == destroyedInst->instanceId) {
+                if (++missed <= 20) logError("HLD reference check: inst %u slot %u still refers to destroyed %u\n", inst->instanceId,
+                                             (unsigned) slotIndex, destroyedInst->instanceId);
+                *value = RValue_makeInt32(INSTANCE_NOONE);
+            }
+        }
+    }
+    arrfree(flagged);
+    if (++checks % 200 == 0) logInfo("HLD reference check: %u destroys, %u missed references\n", checks, missed);
+#endif
 }
 
 void Runner_executeCleanupEvent(Runner* runner, Instance* inst) {

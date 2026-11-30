@@ -94,6 +94,7 @@ int main(int argc, char* argv[]) {
             memory.size_user / 1024, memory.size_cdram / 1024, memory.size_phycont / 1024);
     }
     logInfo("Vita clocks ARM=%d GPU=%d MHz\n", scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency());
+    logInfo("Vita battery percent=%d charging=%d\n", scePowerGetBatteryLifePercent(), (int) scePowerIsBatteryCharging());
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
 
     CommandLineArgs args = {0};

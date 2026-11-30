@@ -143,7 +143,20 @@ def graphics_command_source(*, framebuffer_shadow=False, render_tail=False, draw
         driver = with_matrix_array_packets(driver)
     if fence_apis is not None:
         driver = profile_graphics_fences(driver, fence_apis)
-    return with_graphics_stream(driver) if stream else driver
+    driver = with_graphics_stream(driver) if stream else driver
+    # Larger packets and a deeper queue (HLDC_GFX_CHUNK_COMMANDS, HLDC_GFX_CHUNKS): East Lab records ~1,400 commands a
+    # frame, which 32-command packets turned into ~44 handoffs to the worker.
+    import os
+    import re
+    commands = os.environ.get("HLDC_GFX_CHUNK_COMMANDS")
+    if commands:
+        driver, n = re.subn(r"VITA_GRAPHICS_CHUNK_COMMANDS = \d+", f"VITA_GRAPHICS_CHUNK_COMMANDS = {int(commands)}", driver)
+        assert n == 1
+    chunks = os.environ.get("HLDC_GFX_CHUNKS")
+    if chunks and stream:
+        driver, n = re.subn(r"VITA_GRAPHICS_CHUNKS = \d+", f"VITA_GRAPHICS_CHUNKS = {int(chunks)}", driver)
+        assert n == 1
+    return driver
 
 
 def with_matrix_array_packets(code):

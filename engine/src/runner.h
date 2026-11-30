@@ -292,6 +292,9 @@ typedef struct {
         // Same reasoning as runtimeLayerId: part_system_create during a draw event can realloc the pool.
         int32_t particleSystemId;
     };
+    // DRAWABLE_INSTANCE: the instance's id, kept so an updated list can drop destroyed (freed) instances and sort
+    // without reading each instance (drawable_incremental_source.py).
+    uint32_t hldInstanceId;
 } Drawable;
 
 // stb_ds hashmap entry for ds_map: string key -> RValue

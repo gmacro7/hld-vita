@@ -15,7 +15,22 @@ from runtime_verification_source import replace_once
 
 HELPERS = r'''
 // ===[ Effect buffer cache ]===
-enum { HLD_SFX_CACHE_LIMIT = 24 * 1024 * 1024 };
+// Reads the game itself is waiting for (texture pages) set this; background loaders pause between 64 KB pieces while
+// it is set, so the memory card serves the game first.
+volatile int hldForegroundIO;
+static bool hldBgRead(FILE* file, void* buffer, size_t bytes) {
+    uint8_t* at = (uint8_t*) buffer;
+    while (bytes > 0) {
+        for (int waited = 0; __atomic_load_n(&hldForegroundIO, __ATOMIC_ACQUIRE) > 0 && waited < 300; ++waited)
+            sceKernelDelayThread(1000);
+        const size_t piece = bytes < (64u << 10) ? bytes : (64u << 10);
+        if (fread(at, 1, piece, file) != piece) return false;
+        at += piece;
+        bytes -= piece;
+    }
+    return true;
+}
+enum { HLD_SFX_CACHE_LIMIT = 32 * 1024 * 1024 };
 static ALuint* hldSfxBuffers;
 static uint32_t hldSfxCount;
 static size_t hldSfxBytes;
@@ -25,6 +40,7 @@ static uint64_t hldSfxMissStart;
 static uint32_t* hldSfxBytesOf;   // per sound: bytes of its cached buffer
 static uint32_t* hldSfxLastUse;   // per sound: hldSfxClock at its last play
 static uint32_t hldSfxClock;
+static uint8_t* hldSfxPinned;     // per sound: in the shared set of room-sounds.txt (kept in memory)
 static unsigned hldSfxEvictions;
 static bool hldSfxWarmUpload(AlAudioSystem* ma, int32_t soundIndex, SoundInstance* slot);
 static void hldSfxWarmStart(AlAudioSystem* ma);
@@ -51,7 +67,8 @@ static bool hldSfxMakeRoom(AlAudioSystem* ma, size_t bytes) {
     while (hldSfxBytes + bytes > HLD_SFX_CACHE_LIMIT) {
         int32_t oldest = -1;
         for (uint32_t i = 0; i < hldSfxCount; ++i) {
-            if (hldSfxBuffers[i] == 0 || (oldest >= 0 && hldSfxLastUse[i] >= hldSfxLastUse[oldest])) continue;
+            if (hldSfxBuffers[i] == 0 || (hldSfxPinned != NULL && hldSfxPinned[i]) ||
+                (oldest >= 0 && hldSfxLastUse[i] >= hldSfxLastUse[oldest])) continue;
             bool playing = false;
             for (int v = 0; v < MAX_SOUND_INSTANCES && !playing; ++v)
                 playing = ma->instances[v].active && !ma->instances[v].streaming && ma->instances[v].alBuffer == hldSfxBuffers[i];
@@ -103,7 +120,8 @@ static void hldSfxRemember(AlAudioSystem* ma, int32_t soundIndex, ALuint buffer,
 // worker reads each listed embedded Vorbis effect straight from data.win (its own file handle; offsets and sizes
 // are immutable) and decodes it to PCM. The first play then only uploads that PCM. New first plays are appended
 // to the list by the same worker, so the set grows with what the player actually hears.
-enum { HLD_WARM_IDLE = 0, HLD_WARM_QUEUED = 1, HLD_WARM_READY = 2, HLD_WARM_DONE = 3, HLD_WARM_PCM_LIMIT = 16 * 1024 * 1024,
+enum { HLD_WARM_IDLE = 0, HLD_WARM_QUEUED = 1, HLD_WARM_READY = 2, HLD_WARM_DONE = 3, HLD_WARM_CLAIMED = 4,
+       HLD_WARM_PCM_LIMIT = 16 * 1024 * 1024,
        HLD_ROOM_PCM_LIMIT = 12 * 1024 * 1024, HLD_ROOM_NAME = 48 };
 typedef struct { int state; void* block; const uint8_t* pcm; uint32_t bytes; int channels, rate, bits; } HldWarm;
 static HldWarm* hldWarm;
@@ -159,7 +177,7 @@ static HldWarmResult hldWarmOne(FILE* archive, const DataWin* dw, int32_t index,
     if (!entry->present || entry->dataSize < 4) return HLD_WARM_NOT_EMBEDDED;
     uint8_t* bytes = (uint8_t*) malloc(entry->dataSize);
     if (bytes == NULL) return HLD_WARM_READ_FAIL;
-    if (fseek(archive, (long) entry->dataOffset, SEEK_SET) != 0 || fread(bytes, 1, entry->dataSize, archive) != entry->dataSize) {
+    if (fseek(archive, (long) entry->dataOffset, SEEK_SET) != 0 || !hldBgRead(archive, bytes, entry->dataSize)) {
         free(bytes); return HLD_WARM_READ_FAIL;
     }
     HldWarm* warm = &hldWarm[index];
@@ -192,6 +210,91 @@ static int32_t hldWarmIndexOf(const DataWin* dw, const char* name) {
     return -1;
 }
 
+// ---- The room plan (room-sounds.txt, made by the builder: port/tools/make_room_sounds.py) ----
+// "*<TAB>indices" is the shared set (player, screen, music), loaded at startup and pinned; "room<TAB>indices" is what a
+// room adds, loaded when it starts and freed when it is left if never played.
+typedef struct { char name[HLD_ROOM_NAME]; int32_t* sounds; int count; } HldRoomPlan;
+static HldRoomPlan* hldRoomPlans;
+static int hldRoomPlanCount;
+static int32_t* hldSharedSounds;
+static int hldSharedCount;
+static volatile unsigned hldSfxRequests;   // play requests for sounds not loaded yet (hldSfxDefer)
+
+static int32_t* hldParseIndices(const char* text, int* count, uint32_t limit) {
+    int32_t* out = NULL;
+    *count = 0;
+    for (const char* at = text; *at != '\0';) {
+        char* end = NULL;
+        const long value = strtol(at, &end, 10);
+        if (end == at) { ++at; continue; }
+        at = end;
+        if (value < 0 || (uint32_t) value >= limit) continue;
+        int32_t* grown = (int32_t*) realloc(out, (size_t) (*count + 1) * sizeof(int32_t));
+        if (grown == NULL) break;
+        out = grown;
+        out[(*count)++] = (int32_t) value;
+    }
+    return out;
+}
+
+static bool hldLoadRoomPlan(const DataWin* dw) {
+    FILE* file = fopen("ux0:data/hld-vm/room-sounds.txt", "r");
+    if (file == NULL) return false;
+    static char line[16384];
+    while (fgets(line, sizeof(line), file) != NULL) {
+        char* tab = strchr(line, '\t');
+        if (tab == NULL) continue;
+        *tab++ = '\0';
+        int count = 0;
+        int32_t* sounds = hldParseIndices(tab, &count, dw->sond.count);
+        if (strcmp(line, "*") == 0) { hldSharedSounds = sounds; hldSharedCount = count; continue; }
+        HldRoomPlan* grown = (HldRoomPlan*) realloc(hldRoomPlans, (size_t) (hldRoomPlanCount + 1) * sizeof(HldRoomPlan));
+        if (grown == NULL) { free(sounds); break; }
+        hldRoomPlans = grown;
+        HldRoomPlan* plan = &hldRoomPlans[hldRoomPlanCount++];
+        snprintf(plan->name, sizeof(plan->name), "%s", line);
+        plan->sounds = sounds;
+        plan->count = count;
+    }
+    fclose(file);
+    return hldSharedSounds != NULL;
+}
+
+// Worker thread: load one sound it owns (state QUEUED) into memory; READY on success, DONE if it can't be read.
+static bool hldWarmFill(FILE* archive, const DataWin* dw, int32_t index, bool byRoom) {
+    size_t pcmBytes = 0;
+    if (hldWarmOne(archive, dw, index, &pcmBytes) != HLD_WARM_OK) {
+        __atomic_store_n(&hldWarm[index].state, HLD_WARM_DONE, __ATOMIC_RELEASE);
+        return false;
+    }
+    if (byRoom) {
+        __atomic_add_fetch(&hldWarmPending, hldWarm[index].bytes, __ATOMIC_ACQ_REL);
+        hldWarmByRoom[index] = 1;
+    }
+    hldWarmBytes += pcmBytes;
+    __atomic_store_n(&hldWarm[index].state, HLD_WARM_READY, __ATOMIC_RELEASE);
+    return true;
+}
+
+// Worker thread: claim an idle sound for prefetching.
+static bool hldWarmClaim(int32_t index) {
+    if (hldSfxBuffers != NULL && (uint32_t) index < hldSfxCount && hldSfxBuffers[index] != 0) return false;  // cached
+    int idle = HLD_WARM_IDLE;
+    return __atomic_compare_exchange_n(&hldWarm[index].state, &idle, HLD_WARM_QUEUED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+// Worker thread: sounds the game asked for that were not loaded yet come first, before any prefetching.
+static unsigned hldServeRequests(FILE* archive, const DataWin* dw) {
+    static unsigned served;
+    const unsigned requests = __atomic_load_n(&hldSfxRequests, __ATOMIC_ACQUIRE);
+    if (requests == served) return 0;
+    served = requests;
+    unsigned loaded = 0;
+    for (uint32_t i = 0; i < dw->sond.count; ++i)
+        if (__atomic_load_n(&hldWarm[i].state, __ATOMIC_ACQUIRE) == HLD_WARM_QUEUED) loaded += hldWarmFill(archive, dw, (int32_t) i, false);
+    return loaded;
+}
+
 static int hldSfxWarmWorker(SceSize args, void* argp) {
     (void) args; (void) argp;
     const DataWin* dw = hldWarmData;
@@ -200,8 +303,7 @@ static int hldSfxWarmWorker(SceSize args, void* argp) {
     char line[192];
     unsigned warmed = 0, tagged = 0, noName = 0, played = 0, notEmbedded = 0, readFail = 0, notOgg = 0, decodeFail = 0;
     if (archive == NULL) logWarn("Audio: warm worker could not open data.win\n");
-    // Lines are "name" (heard before, warmed at startup up to HLD_WARM_PCM_LIMIT) or "name<TAB>room" (also prefetched
-    // on entering that room).
+    // Lines are "name" (heard before) or "name<TAB>room" (slow the first time in that room: prefetched there).
     while (list != NULL && archive != NULL && fgets(line, sizeof(line), list) != NULL) {
         line[strcspn(line, "\r\n")] = '\0';
         char* room = strchr(line, '\t');
@@ -217,8 +319,19 @@ static int hldSfxWarmWorker(SceSize args, void* argp) {
         if (hldSfxPlayed[index]) { ++played; continue; }
         hldSfxPlayed[index] = 1;  // listed already: not appended again
     }
-    // Startup pass over untagged names, in the order first heard.
-    if (list != NULL && archive != NULL) {
+    const bool planned = archive != NULL && hldLoadRoomPlan(dw);
+    if (planned) {
+        // The shared set, pinned in memory for the whole run.
+        for (int k = 0; k < hldSharedCount; ++k) {
+            hldServeRequests(archive, dw);
+            const int32_t index = hldSharedSounds[k];
+            hldSfxPinned[index] = 1;
+            if (!hldWarmClaim(index)) continue;
+            warmed += hldWarmFill(archive, dw, index, false);
+            sceKernelDelayThread(500);
+        }
+    } else if (list != NULL && archive != NULL) {
+        // No plan (an older build's data): warm what was heard before, in the order first heard.
         rewind(list);
         while (fgets(line, sizeof(line), list) != NULL) {
             line[strcspn(line, "\r\n")] = '\0';
@@ -240,23 +353,31 @@ static int hldSfxWarmWorker(SceSize args, void* argp) {
             sceKernelDelayThread(2000);
         }
     }
-    logInfo("Audio: warmed %u effects (%u KB) list=%d tagged=%u noName=%u played=%u notEmbedded=%u readFail=%u notOgg=%u decodeFail=%u\n",
-            warmed, (unsigned) (hldWarmBytes / 1024), list != NULL, tagged, noName, played, notEmbedded, readFail, notOgg, decodeFail);
+    logInfo("Audio: warmed %u effects (%u KB) plan=%d shared=%d rooms=%d list=%d tagged=%u noName=%u played=%u "
+            "notEmbedded=%u readFail=%u notOgg=%u decodeFail=%u\n", warmed, (unsigned) (hldWarmBytes / 1024), planned,
+            hldSharedCount, hldRoomPlanCount, list != NULL, tagged, noName, played, notEmbedded, readFail, notOgg, decodeFail);
     if (list != NULL) fclose(list);
     int written = 0;
     unsigned roomSeen = 0, idle = 0;
     char room[HLD_ROOM_NAME];
     for (;;) {
-        sceKernelDelayThread(50 * 1000);
+        sceKernelDelayThread(4000);
+        if (archive != NULL) hldServeRequests(archive, dw);
         const unsigned serial = __atomic_load_n(&hldSfxRoomSerial, __ATOMIC_ACQUIRE);
         if (serial != roomSeen && archive != NULL) {
             roomSeen = serial;
             snprintf(room, sizeof(room), "%s", hldSfxCurrentRoom);
+            const HldRoomPlan* plan = NULL;
+            for (int r = 0; r < hldRoomPlanCount && plan == NULL; ++r)
+                if (strcmp(hldRoomPlans[r].name, room) == 0) plan = &hldRoomPlans[r];
             // Drop what was prefetched for other rooms and never played (the main thread claims READY entries first).
             for (uint32_t i = 0; i < dw->sond.count; ++i) {
-                if (!hldWarmByRoom[i] || (hldWarmRoom[i][0] != '\0' && strcmp(hldWarmRoom[i], room) == 0)) continue;
+                if (!hldWarmByRoom[i]) continue;
+                bool wanted = hldWarmRoom[i][0] != '\0' && strcmp(hldWarmRoom[i], room) == 0;
+                for (int k = 0; plan != NULL && k < plan->count && !wanted; ++k) wanted = plan->sounds[k] == (int32_t) i;
+                if (wanted) continue;
                 int ready = HLD_WARM_READY;
-                if (!__atomic_compare_exchange_n(&hldWarm[i].state, &ready, HLD_WARM_QUEUED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+                if (!__atomic_compare_exchange_n(&hldWarm[i].state, &ready, HLD_WARM_CLAIMED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
                 const uint32_t bytes = hldWarm[i].bytes;
                 free(hldWarm[i].block);
                 hldWarm[i].block = NULL;
@@ -266,23 +387,29 @@ static int hldSfxWarmWorker(SceSize args, void* argp) {
                 __atomic_sub_fetch(&hldWarmPending, bytes < pending ? bytes : pending, __ATOMIC_ACQ_REL);
                 __atomic_store_n(&hldWarm[i].state, HLD_WARM_IDLE, __ATOMIC_RELEASE);
             }
+            // This room's planned sounds, then the ones learned as slow here.
             unsigned count = 0;
+            const uint64_t started = nowNanos();
+            for (int k = 0; plan != NULL && k < plan->count; ++k) {
+                hldServeRequests(archive, dw);
+                if (__atomic_load_n(&hldSfxRoomSerial, __ATOMIC_ACQUIRE) != roomSeen) break;  // left the room already
+                if (__atomic_load_n(&hldWarmPending, __ATOMIC_ACQUIRE) > HLD_ROOM_PCM_LIMIT) break;
+                const int32_t index = plan->sounds[k];
+                if (hldWarmClaim(index)) count += hldWarmFill(archive, dw, index, true);
+            }
             for (uint32_t i = 0; i < dw->sond.count; ++i) {
                 if (hldWarmRoom[i][0] == '\0' || strcmp(hldWarmRoom[i], room) != 0) continue;
-                if (__atomic_load_n(&hldWarm[i].state, __ATOMIC_ACQUIRE) != HLD_WARM_IDLE) continue;
-                if (hldSfxBuffers != NULL && i < hldSfxCount && hldSfxBuffers[i] != 0) continue;  // already cached
+                if (__atomic_load_n(&hldSfxRoomSerial, __ATOMIC_ACQUIRE) != roomSeen) break;
                 if (__atomic_load_n(&hldWarmPending, __ATOMIC_ACQUIRE) > HLD_ROOM_PCM_LIMIT) break;
-                size_t pcmBytes = 0;
-                if (hldWarmOne(archive, dw, (int32_t) i, &pcmBytes) != HLD_WARM_OK) continue;
-                __atomic_add_fetch(&hldWarmPending, hldWarm[i].bytes, __ATOMIC_ACQ_REL);
-                hldWarmByRoom[i] = 1;
-                __atomic_store_n(&hldWarm[i].state, HLD_WARM_READY, __ATOMIC_RELEASE);
-                ++count;
-                if (__atomic_load_n(&hldSfxRoomSerial, __ATOMIC_ACQUIRE) != roomSeen) break;  // left the room already
+                if (hldWarmClaim((int32_t) i)) count += hldWarmFill(archive, dw, (int32_t) i, true);
             }
-            if (count > 0) { hldRoomWarmed += count; logInfo("Audio: prefetched %u sounds for %s (pending %u KB)\n", count, room, (unsigned) (hldWarmPending / 1024)); }
+            if (count > 0) {
+                hldRoomWarmed += count;
+                logInfo("Audio: prefetched %u sounds for %s in %.0f ms (pending %u KB)\n", count, room,
+                        (nowNanos() - started) * 1e-6, (unsigned) (hldWarmPending / 1024));
+            }
         }
-        if (++idle < 100) continue;  // the list is appended every ~5 s
+        if (++idle < 1250) continue;  // the list is appended every ~5 s
         idle = 0;
         const int count = __atomic_load_n(&hldWarmNewCount, __ATOMIC_ACQUIRE);
         if (count == written) continue;
@@ -309,8 +436,9 @@ static void hldSfxWarmStart(AlAudioSystem* ma) {
     hldWarmNewRoom = calloc(dw->sond.count, sizeof(*hldWarmNewRoom));
     hldWarmRoom = calloc(dw->sond.count, sizeof(*hldWarmRoom));
     hldWarmByRoom = (uint8_t*) calloc(dw->sond.count, 1);
+    hldSfxPinned = (uint8_t*) calloc(dw->sond.count, 1);
     if (hldWarm == NULL || hldSfxPlayed == NULL || hldWarmNew == NULL || hldWarmNewRoom == NULL || hldWarmRoom == NULL ||
-        hldWarmByRoom == NULL) return;
+        hldWarmByRoom == NULL || hldSfxPinned == NULL) return;
     hldWarmData = dw;
     hldWarmThread = sceKernelCreateThread("HldSfxWarm", hldSfxWarmWorker, 120, 0x20000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
     if (hldWarmThread >= 0) sceKernelStartThread(hldWarmThread, 0, NULL);
@@ -320,7 +448,7 @@ static bool hldSfxWarmUpload(AlAudioSystem* ma, int32_t soundIndex, SoundInstanc
     if (hldWarm == NULL || soundIndex < 0 || (uint32_t) soundIndex >= hldSfxCount) return false;
     HldWarm* warm = &hldWarm[soundIndex];
     int ready = HLD_WARM_READY;  // claim it: the worker may otherwise free a room prefetch it no longer needs
-    if (!__atomic_compare_exchange_n(&warm->state, &ready, HLD_WARM_QUEUED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return false;
+    if (!__atomic_compare_exchange_n(&warm->state, &ready, HLD_WARM_CLAIMED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return false;
     const uint32_t bytes = warm->bytes;
     const ALenum format = warm->channels == 2 ? (warm->bits == 8 ? AL_FORMAT_STEREO8 : AL_FORMAT_STEREO16)
                                               : (warm->bits == 8 ? AL_FORMAT_MONO8 : AL_FORMAT_MONO16);
@@ -347,18 +475,98 @@ static bool hldSfxIsCached(ALuint buffer) {
     for (uint32_t i = 0; i < hldSfxCount; ++i) if (hldSfxBuffers[i] == buffer) return true;
     return false;
 }
+
+// ---- Plays of sounds not in memory yet: never read on the game's thread ----
+// The voice is set up as usual but without its buffer, counts as playing, and the warm worker loads the sound
+// ahead of all prefetching; the audio update attaches it and starts the voice (a frame or two late).
+static int32_t* hldPendingSound;  // per voice slot: the sound it waits for, or -1
+static SoundInstance* hldPendingBase;
+static unsigned hldDeferred;
+
+static bool hldSfxPending(const SoundInstance* inst) {
+    if (hldPendingSound == NULL) return false;
+    const ptrdiff_t slot = inst - hldPendingBase;
+    return slot >= 0 && slot < MAX_SOUND_INSTANCES && hldPendingSound[slot] >= 0;
+}
+
+static void hldSfxClearPending(const SoundInstance* inst) {
+    if (hldSfxPending(inst)) hldPendingSound[inst - hldPendingBase] = -1;
+}
+
+static bool hldSfxDefer(AlAudioSystem* ma, int32_t soundIndex, SoundInstance* slot) {
+    if (hldWarm == NULL || hldWarmThread < 0 || soundIndex < 0 || (uint32_t) soundIndex >= hldSfxCount) return false;
+    const DataWin* dw = ma->base.audioGroups[0];
+    const Sound* sound = &dw->sond.sounds[soundIndex];
+    if (sound->audioGroup != 0 || sound->audioFile < 0) return false;  // only data.win's own effects
+    if (hldPendingSound == NULL) {
+        hldPendingSound = (int32_t*) malloc(MAX_SOUND_INSTANCES * sizeof(int32_t));
+        if (hldPendingSound == NULL) return false;
+        for (int i = 0; i < MAX_SOUND_INSTANCES; ++i) hldPendingSound[i] = -1;
+        hldPendingBase = ma->instances;
+    }
+    HldWarm* warm = &hldWarm[soundIndex];
+    int state = __atomic_load_n(&warm->state, __ATOMIC_ACQUIRE);
+    if ((state == HLD_WARM_IDLE || state == HLD_WARM_DONE) &&
+        __atomic_compare_exchange_n(&warm->state, &state, HLD_WARM_QUEUED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        state = HLD_WARM_QUEUED;
+    if (state != HLD_WARM_QUEUED && state != HLD_WARM_READY) return false;  // being freed: load it here as before
+    hldPendingSound[slot - ma->instances] = soundIndex;
+    __atomic_add_fetch(&hldSfxRequests, 1, __ATOMIC_ACQ_REL);
+    hldSfxMarkPlayed(soundIndex, true);  // tagged with this room, so a later visit prefetches it
+    if (hldDeferred++ % 10 == 0) logInfo("Audio: loading %s in the background (%u so far)\n", sound->name, hldDeferred);
+    return true;
+}
+
+// Audio update: start a waiting voice once its sound is in memory. True while it waits (it must not be reaped).
+static bool hldSfxResolvePending(AlAudioSystem* ma, SoundInstance* inst) {
+    if (!hldSfxPending(inst)) return false;
+    const int32_t soundIndex = hldPendingSound[inst - hldPendingBase];
+    if (soundIndex != inst->soundIndex) { hldSfxClearPending(inst); return false; }
+    const ALuint cached = hldSfxBuffers != NULL ? hldSfxBuffers[soundIndex] : 0;
+    bool attached = false;
+    if (cached != 0) {  // another voice brought it in meanwhile
+        alDeleteBuffers(1, &inst->alBuffer);
+        inst->alBuffer = cached;
+        alSourcei(inst->alSource, AL_BUFFER, cached);
+        hldSfxLastUse[soundIndex] = ++hldSfxClock;
+        attached = true;
+    } else {
+        const int state = __atomic_load_n(&hldWarm[soundIndex].state, __ATOMIC_ACQUIRE);
+        if (state == HLD_WARM_READY) {
+            hldSfxMissStart = nowNanos();
+            attached = hldSfxWarmUpload(ma, soundIndex, inst);
+        } else if (state == HLD_WARM_QUEUED || state == HLD_WARM_CLAIMED) {
+            return true;  // still loading
+        }
+    }
+    hldSfxClearPending(inst);
+    if (!attached) return false;  // it could not be read: the voice ends quietly
+    if (!inst->paused) alSourcePlay(inst->alSource);
+    return true;
+}
 '''
 
 
 def with_effect_buffer_cache(code):
+    code = replace_once(code, "static bool isInstancePlaying(const SoundInstance* inst) {",
+                        "static bool hldSfxPending(const SoundInstance*); static void hldSfxClearPending(const SoundInstance*); "
+                        "static bool hldSfxDefer(AlAudioSystem*, int32_t, SoundInstance*); "
+                        "static bool hldSfxResolvePending(AlAudioSystem*, SoundInstance*);\n"
+                        "static bool isInstancePlaying(const SoundInstance* inst) {")
+    code = replace_once(code, "    return !inst->paused && (inst->pendingStart || inst->streaming || alSourceIsPlaying(inst->alSource));",
+                        "    return !inst->paused && (inst->pendingStart || inst->streaming || alSourceIsPlaying(inst->alSource) ||\n"
+                        "                             hldSfxPending(inst));")
+    code = replace_once(code, "        // Clean up ended non-looping sounds (ma_sound_at_end avoids reaping still-loading async sounds)\n",
+                        "        if (hldSfxResolvePending(ma, inst)) continue;  // waiting for its sound to load\n"
+                        "        // Clean up ended non-looping sounds (ma_sound_at_end avoids reaping still-loading async sounds)\n")
     code = replace_once(code, 'static void releaseInstance(SoundInstance* inst) {',
                         'static bool hldSfxReuse(AlAudioSystem*, int32_t, SoundInstance*); '
                         'static void hldSfxRemember(AlAudioSystem*, int32_t, ALuint, uint32_t); '
                         'static bool hldSfxIsCached(ALuint); '
-                        'static void releaseInstance(SoundInstance* inst) {')
+                        'static void releaseInstance(SoundInstance* inst) { hldSfxClearPending(inst);')
     code = replace_once(code, '            AudioEntry* entry = &group->audo.entries[sound->audioFile];',
                         '            AudioEntry* entry = &group->audo.entries[sound->audioFile]; '
-                        'if (hldSfxReuse(ma, soundIndex, slot)) goto hldSfxReused;')
+                        'if (hldSfxReuse(ma, soundIndex, slot) || hldSfxDefer(ma, soundIndex, slot)) goto hldSfxReused;')
     # The first of the two attach lines is the embedded (AUDO) branch.
     attach = '            alSourcei(slot->alSource, AL_BUFFER, slot->alBuffer);'
     first = code.index(attach)

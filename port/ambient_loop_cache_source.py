@@ -19,7 +19,7 @@ CONDITION = '''    if (sound != nullptr && !inAudo && loop && ma->base.dw->gen8.
         ma->base.dw->gen8.wadVersion == 15 && sound->name != nullptr &&
         strncmp(sound->name, "MUS_", 4) == 0) {'''
 
-# Large external effects (the boss door music, wind and snow beds, jingles: 100-450 KB of Vorbis, up to 8 MB of PCM)
+# Large external effects (the boss door music, wind and snow beds, jingles, checkpoint hum: 32-450 KB of Vorbis)
 # were decoded whole on the main thread at every play (too big for the cache): 2.4 s for the door music. They stream.
 NEW_CONDITION = '''    if (sound != nullptr && !inAudo && ma->base.dw->gen8.gameID == 742741103 &&
         ma->base.dw->gen8.wadVersion == 15 && sound->name != nullptr &&
@@ -139,7 +139,7 @@ bool hldLoopUseCache(AlAudioSystem* ma, int32_t soundIndex, Sound* sound) {
     return false;  // this start streams; the decoded copy is used from the next start on
 }
 
-enum { HLD_STREAM_EFFECT_FILE_BYTES = 96 * 1024 };
+enum { HLD_STREAM_EFFECT_FILE_BYTES = 32 * 1024 };  // the checkpoint ambience (52 KB) decoded for 178 ms
 static int32_t* hldExternalBytes; // per sound: -1 unknown, else the external file's size
 bool hldStreamLargeEffect(AlAudioSystem* ma, int32_t soundIndex, Sound* sound) {
     if (strncmp(sound->name, "MUS_", 4) == 0 || soundIndex < 0) return false;

@@ -243,6 +243,7 @@ def main():
     step("Repacking the textures for the Vita (10-20 minutes the first time)")
     prepare_game.textures(data)
     prepare_game.vita_icons(data)
+    prepare_game.room_sounds(data)
     step("Translating the game scripts to C")
     parts = generate_sources(recipe)
     objects = compile_game_code(recipe, sdk, parts)

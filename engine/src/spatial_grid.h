@@ -68,6 +68,39 @@ static inline SpatialGridRange SpatialGrid_computeCellRange(SpatialGrid* grid, G
     return ret;
 }
 
+// An instance's cells are the full rectangle of its bounds' cell range, listed column by column (SpatialGrid_syncGrid
+// is their only writer), so the first and last entries are its corners: membership tests and the first cell of a query
+// range in (column, row) order need no walk over the list. HLD_CELLRECT_CHECK compares with the walk.
+static inline bool SpatialGrid_rectListed(const Instance* o, SpatialGridRange r) {
+    const ptrdiff_t n = arrlen(o->collisionCells);
+    if (n <= 0) return false;
+    const int32_t x0 = SpatialGrid_unpackGridX(o->collisionCells[0]), y0 = SpatialGrid_unpackGridY(o->collisionCells[0]);
+    const int32_t x1 = SpatialGrid_unpackGridX(o->collisionCells[n - 1]), y1 = SpatialGrid_unpackGridY(o->collisionCells[n - 1]);
+    const bool listed = !(x1 < r.minGridX || x0 > r.maxGridX || y1 < r.minGridY || y0 > r.maxGridY);
+#ifdef HLD_CELLRECT_CHECK
+    bool walk = false;
+    for (ptrdiff_t c = 0; c < n; ++c) { const int32_t cx = SpatialGrid_unpackGridX(o->collisionCells[c]), cy = SpatialGrid_unpackGridY(o->collisionCells[c]);
+        if (cx >= r.minGridX && cx <= r.maxGridX && cy >= r.minGridY && cy <= r.maxGridY) { walk = true; break; } }
+    if (walk != listed) abort();
+#endif
+    return listed;
+}
+static inline void SpatialGrid_rectFirst(const Instance* o, SpatialGridRange r, int64_t rows, int64_t* order, int32_t* gx, int32_t* gy) {
+    if (SpatialGrid_rectListed(o, r)) {
+        const int32_t x0 = SpatialGrid_unpackGridX(o->collisionCells[0]), y0 = SpatialGrid_unpackGridY(o->collisionCells[0]);
+        *gx = x0 > r.minGridX ? x0 : r.minGridX;
+        *gy = y0 > r.minGridY ? y0 : r.minGridY;
+        *order = (int64_t) (*gx - r.minGridX) * rows + (*gy - r.minGridY);
+    }
+#ifdef HLD_CELLRECT_CHECK
+    int64_t best = INT64_MAX; int32_t bx = 0, by = 0;
+    for (ptrdiff_t c = 0; c < arrlen(o->collisionCells); ++c) { const int32_t cx = SpatialGrid_unpackGridX(o->collisionCells[c]), cy = SpatialGrid_unpackGridY(o->collisionCells[c]);
+        if (cx < r.minGridX || cx > r.maxGridX || cy < r.minGridY || cy > r.maxGridY) continue;
+        const int64_t k = (int64_t) (cx - r.minGridX) * rows + (cy - r.minGridY); if (k < best) { best = k; bx = cx; by = cy; } }
+    if (best != *order || (best != INT64_MAX && (bx != *gx || by != *gy))) abort();
+#endif
+}
+
 static inline bool SpatialGrid_instanceOverlapsRange(Instance* instance, SpatialGridRange range) {
     repeat(arrlen(instance->collisionCells), i) {
         uint16_t cellX = SpatialGrid_unpackGridX(instance->collisionCells[i]);

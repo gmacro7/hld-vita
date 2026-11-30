@@ -65,10 +65,14 @@ def main():
     configure_engine()
     environment = dict(os.environ, PATH=f"{SDK / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}", VITASDK=str(SDK))
     subprocess.run(["ninja", "-C", str(ENGINE_BUILD)], check=True, env=environment)
-    environment.update(HLDC_DIR="build-out", HLDC_TRANSLATE=os.environ.get("HLDC_TRANSLATE", "hot-entries-v5.txt"),
+    environment.update(HLDC_DIR="build-out", HLDC_TRANSLATE=os.environ.get("HLDC_TRANSLATE", "hot-entries-v6.txt"),
                        HLDC_NATIVE_SCRIPTS="1",
                        HLDC_PORTABLE_PROFILE="1",
                        HLDC_VITA_ROWS="0", HLDC_BOOT_PREFETCH="0")
+    # The sprite renderer runs on the graphics worker (second core), with larger, more numerous command packets.
+    # HLDC_RENDER_THREAD=0 builds without it; the marker ux0:data/hld-vm/no-renderer-thread turns it off at run time.
+    for key, value in (("HLDC_RENDER_THREAD", "1"), ("HLDC_GFX_CHUNK_COMMANDS", "256"), ("HLDC_GFX_CHUNKS", "6")):
+        environment.setdefault(key, value)
     subprocess.run([str(DEPS / "venv" / "bin" / "python"), "build-hldc-vita.py", *PORT_FLAGS],
                    cwd=ROOT / "port", check=True, env=environment)
     vpk = sorted((ROOT / "build").glob("HyperLightDrifter-*.vpk"), key=lambda p: p.stat().st_mtime)
