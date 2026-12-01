@@ -234,6 +234,16 @@ def with_engine_speedups_builtins(code, verify=False):
     body = replace_once(code[start:end], POINT_SNAPSHOT, POINT_IN_PLACE)
     body = replace_once(body, "    Runner_popInstanceSnapshot(runner, snapBase);", "    if (!hldInPlace) Runner_popInstanceSnapshot(runner, snapBase);")
     code = code[:start] + body + code[end:]
+    # instance_position(x, y, obj) is collision_point(x, y, obj, precise, not excluding self): it scanned a snapshot of
+    # every instance of obj per call. The railgun's aim laser asks for block/block2/SwitchParent at each pixel of its
+    # ray (~1,500 calls a frame, ~100 ms in the Bog camp); collision_point visits only the cells around the point,
+    # in the same order, so the same instance comes back.
+    start = code.index("static RValue builtin_instance_position(VMContext* ctx, RValue* args, int32_t argCount) {")
+    end = code.index("\n}\n", start)
+    code = code[:start] + '''static RValue builtin_instance_position(VMContext* ctx, RValue* args, int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("instance_position", 3, RValue_makeReal((GMLReal) INSTANCE_NOONE));
+    RValue pointArgs[5] = {args[0], args[1], args[2], RValue_makeReal(1), RValue_makeReal(0)};
+    return builtin_collision_point(ctx, pointArgs, 5);''' + code[end:]
     start = code.index("static RValue builtin_collision_circle(VMContext* ctx, RValue* args, int32_t argCount) {")
     end = code.index("\n}\n", start)
     declaration = ("extern bool hldCircleByObject(VMContext*, GMLReal, GMLReal, GMLReal, GMLReal, GMLReal, GMLReal, GMLReal, "

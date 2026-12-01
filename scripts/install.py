@@ -24,7 +24,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DESTINATION = "/ux0:/data/hld-vm"
-GAME_FILES = {".win", ".ogg", ".txt", ".lvl", ".png", ".webm", ".ini", ".dat"}
+# The cinematics go as converted MP4s (work/vita/video/), so the original .webm files stay on the computer.
+GAME_FILES = {".win", ".ogg", ".txt", ".lvl", ".png", ".ini", ".dat"}
 # The port's speedups, each switched on by an empty file of this name in ux0:data/hld-vm (the configuration tested
 # on hardware). Delete one on the Vita to fall back to the game's own code for that part.
 FEATURES = ("archive-audio-reads", "builtin-mask-overlap", "collision-target-views", "display-clear", "mine-entry",
@@ -81,6 +82,7 @@ def game_files():
     if (vita / "room-sounds.txt").is_file():
         files += [(vita / "room-sounds.txt", "room-sounds.txt")]
     files += [(p, f"pagez/{p.name}") for p in sorted((vita / "pagez").glob("*.hlz"))]
+    files += [(p, f"video/{p.name}") for p in sorted((vita / "video").glob("*.mp4"))]
     empty = ROOT / "build" / ".empty"
     empty.parent.mkdir(exist_ok=True)
     empty.write_bytes(b"")

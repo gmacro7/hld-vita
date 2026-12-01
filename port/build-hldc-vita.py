@@ -768,7 +768,7 @@ elif options.runtime_refinements:
     elif options.focused_step_profile:
         directory, version = "arm-focused-step-profile", "02.71"
     elif options.stream_slot_obstacles:
-        directory, version = os.environ.get("HLDC_DIR", "arm-hldc"), "02.87"
+        directory, version = os.environ.get("HLDC_DIR", "arm-hldc"), "02.88"
     elif options.stream_line_mask_tiles:
         directory, version = "arm-stream-line-mask-tiles", "02.77"
     elif options.obstacle_line_buckets:
@@ -1125,6 +1125,14 @@ def compile_source(name, edit):
     snapshot = proof / "native-platform-baseline.c"
     code = snapshot.read_text() if name == "vita/native_platform.c" and snapshot.exists() else path.read_text()
     code = edit(code)
+    if os.environ.get("HLDC_VIDEO", "1") == "1":
+        # The game's cinematics on the hardware video decoder (video_player_source.py).
+        if name == "vm_builtins.c":
+            from video_player_source import with_video_builtins
+            code = with_video_builtins(code)
+        elif name == "vita/native_platform.c":
+            from video_player_source import with_video_platform
+            code = with_video_platform(code)
     if os.environ.get("HLDC_RENDER_THREAD") == "1":
         # Renderer vtable on the graphics worker (renderer_thread_source.py; runtime marker renderer-thread).
         if name == "gl/gl_renderer.c":
@@ -1609,7 +1617,7 @@ bool hldShadowProbeHits(Runner* runner, Instance* instance, const RValue* platfo
     if os.environ.get("HLD_TITLE_ID", "HLDV00001") != "HLDVMTEST":
         # The test harness's marker files share ux0:data/hld-vm with the player's app: a run cut short can leave them
         # behind, and the player's app then replayed recorded input over the player's save. Only the test app reads them.
-        for marker in ("input-replay.txt", "input-replay.bin", "test-load-save", "fight.txt", "test-room.txt", "capture-burst"):
+        for marker in ("input-replay.txt", "input-replay.bin", "test-load-save", "fight.txt", "test-room.txt", "capture-burst", "test-keep-weapons"):
             code = code.replace("ux0:data/hld-vm/" + marker, "ux0:data/hld-vm/main-" + marker).replace("/" + marker + "\"", "/main-" + marker + "\"")
     dst.write_text(code)
     argv = shlex.split(next(line for line in commands if " -c " in line and line.endswith(str(path))))
@@ -3766,6 +3774,8 @@ if options.vertex_programs:
     assert link.count("-lvitaGL") == 1
     link[link.index("-lvitaGL")] = str(library)
 link += [str(bridge_obj), *[f"-Wl,--wrap={name}" for name in api]]
+if os.environ.get("HLDC_VIDEO", "1") == "1":
+    link.append("-lSceAvPlayer_stub")
 if os.environ.get("HLDC_DRAWSTATS") == "1":
     link += ["-Wl,--wrap=sceGxmBeginScene", "-Wl,--wrap=sceGxmDraw"]
 elf = out / "butterscotch"

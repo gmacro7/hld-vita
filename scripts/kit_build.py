@@ -244,6 +244,7 @@ def main():
     prepare_game.textures(data)
     prepare_game.vita_icons(data)
     prepare_game.room_sounds(data)
+    prepare_game.videos()
     step("Translating the game scripts to C")
     parts = generate_sources(recipe)
     objects = compile_game_code(recipe, sdk, parts)

@@ -88,8 +88,9 @@ static void pollVitaGamepad(RunnerGamepadState* pads) {
 
 bool platformInit(MAYBE_UNUSED int32_t width, MAYBE_UNUSED int32_t height,
     MAYBE_UNUSED const char* title, MAYBE_UNUSED bool headless, MAYBE_UNUSED bool fullscreen) {
-    rearTouchEnabled = sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START) >= 0;
-    if (!rearTouchEnabled) logWarn("Vita: rear touch sampling unavailable\n");
+    // The rear touchpad no longer heals (too easy to press by accident): it is not sampled, so rearHealPressed()
+    // is always false. Set rearTouchEnabled from sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, ...) to bring it back.
+    rearTouchEnabled = false;
 #ifdef ENABLE_VITA_ASYNC_PRESENT
     VitaPresent_start(swapNow, reportFinishedSwap);
 #endif

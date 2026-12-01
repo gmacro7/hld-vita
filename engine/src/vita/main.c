@@ -68,8 +68,11 @@ int main(int argc, char* argv[]) {
     vglSetParamBufferSize(6 * 1024 * 1024);
     vglSetShaderCachePath("ux0:data/hld-vm/shader_cache");
     // VitaGL needs a mapped vertex pool for the fixed-function renderer.
+    // 18 MB of physically contiguous memory stays with the system for the hardware video decoder (the cinematics,
+    // video_player_source.py: ~16 MB for a 960x544 H.264 stream). vitaGL keeps the other 8 MB of that pool; what it
+    // used beyond that in the busiest fights (up to ~16 MB) goes to its RAM pool instead, which has ~100 MB free.
     vglInitWithCustomThreshold(2 * 1024 * 1024, 960, 544,
-        32 * 1024 * 1024, 0, 0, 0, SCE_GXM_MULTISAMPLE_NONE);
+        32 * 1024 * 1024, 0, 18 * 1024 * 1024, 0, SCE_GXM_MULTISAMPLE_NONE);
 
     SceUID vblankFlag = sceIoOpen("ux0:data/hld-vm/no-vblank", SCE_O_RDONLY, 0);
     if (vblankFlag >= 0) {

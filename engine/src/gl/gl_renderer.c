@@ -2816,7 +2816,9 @@ static void drawText(
     // Vertical alignment offset
     float totalHeight = (float) lineCount * lineStride;
     float valignOffset = 0;
-    if (renderer->drawValign == 1) valignOffset = -totalHeight / 2.0f;
+    // Whole pixels, as GameMaker's runner does: half a pixel here makes GL sample between the font's texel
+    // columns, so 1-pixel strokes vanish from centred text of odd width (the save slots, Quit to Title).
+    if (renderer->drawValign == 1) valignOffset = -floorf(totalHeight / 2.0f);
     else if (renderer->drawValign == 2) valignOffset = -totalHeight;
 
     // Build transform matrix
@@ -2845,7 +2847,7 @@ static void drawText(
         // Horizontal alignment offset for this line
         float lineWidth = TextUtils_measureLineWidth(font, text + lineStart, lineLen);
         float halignOffset = 0;
-        if (renderer->drawHalign == 1) halignOffset = -lineWidth / 2.0f;
+        if (renderer->drawHalign == 1) halignOffset = -floorf(lineWidth / 2.0f);
         else if (renderer->drawHalign == 2) halignOffset = -lineWidth;
 
         float cursorX = halignOffset;

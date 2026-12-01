@@ -612,7 +612,10 @@ static void launchHldTestRoom(Runner* runner, HldTestRoom test) {
     Instance_setSelfVar(vm->globalScopeInstance, VM_getOrAllocateVarID(vm, "charStartingState"),
         RValue_makeInt32(opening && !test.hasPosition ? 1 : -999999));
     Instance_setSelfVar(screen, VM_getOrAllocateVarID(vm, "pauseMenuShow"), RValue_makeInt32(0));
-    if (!opening) Instance_setSelfVar(screen, VM_getOrAllocateVarID(vm, "givePistol"), RValue_makeInt32(1));
+    // Marker test-keep-weapons: keep the loaded save's guns (otherwise the test room hands out the pistol).
+    FILE* keepWeapons = fopen("ux0:data/hld-vm/test-keep-weapons", "r");
+    if (keepWeapons != NULL) fclose(keepWeapons);
+    if (!opening && keepWeapons == NULL) Instance_setSelfVar(screen, VM_getOrAllocateVarID(vm, "givePistol"), RValue_makeInt32(1));
 
     RValue spawn = RValue_makeInt32(spawnObject);
     if (test.hasPosition) {

@@ -11,6 +11,7 @@ Everything made here comes from your own game files and stays in work/ (git-igno
   work/decompiled/   -> the game scripts the port translates to C, decompiled from your data.win
   work/vita/textures.bin, work/vita/pagez/  -> the texture pages repacked for the Vita
   work/vita/room-sounds.txt               -> which sound effects each room can play (loaded ahead of time)
+  work/vita/video/*.mp4                   -> the game's cinematics, converted for the Vita's video decoder
 
 Your game folder and data.win are only read. The decompiler needs one header field changed to open this 2016
 data.win, so it works on a temporary copy that is deleted afterwards.
@@ -157,6 +158,48 @@ def room_sounds(data):
                     str(WORK / "decompiled-all"), str(WORK / "game"), str(table)], check=True)
 
 
+# The game's three cinematics (cttVideoPlayer/*.webm, VP8 + Vorbis) play on PC through a Windows-only plugin. The Vita
+# decodes H.264 + AAC in hardware (SceAvPlayer), so they are converted once, at the screen's size: 960x540 padded to
+# 960x544, BT.601 colours kept as they are, 30000/1001 fps as in the original. No B-frames: the decoder stalled on
+# reordered frames two minutes into the intro.
+VIDEO_ARGS = ["-vf", "scale=960:540,pad=960:544:0:2:black,format=yuv420p", "-c:v", "libx264", "-profile:v", "main",
+              "-level", "3.1", "-preset", "medium", "-crf", "20", "-maxrate", "4M", "-bufsize", "8M", "-g", "60", "-bf", "0",
+              "-colorspace", "smpte170m", "-color_primaries", "smpte170m", "-color_trc", "smpte170m",
+              "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart"]
+
+
+def ffmpeg():
+    """HLD_FFMPEG, else the ffmpeg of the imageio-ffmpeg package in deps/venv, else one on the PATH."""
+    if os.environ.get("HLD_FFMPEG"):
+        return os.environ["HLD_FFMPEG"]
+    found = subprocess.run([str(PYTHON), "-c", "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"],
+                           capture_output=True, text=True)
+    if found.returncode == 0 and found.stdout.strip():
+        return found.stdout.strip()
+    return shutil.which("ffmpeg")
+
+
+def videos():
+    """The intro, mid-game and ending cinematics as H.264 MP4 (work/vita/video/), for the Vita's video decoder."""
+    sources = sorted((WORK / "game" / "cttVideoPlayer").glob("*.webm"))
+    out = WORK / "vita" / "video"
+    todo = [s for s in sources if not (out / f"{s.stem}.mp4").is_file()
+            or (out / f"{s.stem}.mp4").stat().st_mtime < s.stat().st_mtime]
+    if not todo:
+        return
+    tool = ffmpeg()
+    if tool is None:
+        print("No ffmpeg found: the cinematics are skipped on the Vita.")
+        return
+    out.mkdir(parents=True, exist_ok=True)
+    for source in todo:
+        print(f"Converting the {source.stem} video for the Vita (a minute or two)...", flush=True)
+        pending = out / f"{source.stem}.part.mp4"
+        subprocess.run([tool, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), *VIDEO_ARGS,
+                        str(pending)], check=True)
+        os.replace(pending, out / f"{source.stem}.mp4")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("game", type=Path, nargs="?", help="the folder with the 2016 data.win (found or downloaded "
@@ -177,6 +220,7 @@ def main():
     textures(data)
     vita_icons(data)
     room_sounds(data)
+    videos()
     print("Game files prepared. Next: python3 scripts/build.py")
 
 
