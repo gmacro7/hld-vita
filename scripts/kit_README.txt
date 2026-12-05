@@ -4,6 +4,9 @@ HLD Vita Builder
 Makes the unofficial PS Vita port of Hyper Light Drifter from your own copy of the game.
 You need Hyper Light Drifter on Steam. This kit contains no game files.
 
+On the Vita you also need the shader compiler libshacccg.suprx (many Vita ports need it, so you may have it already;
+see "Shader compiler" below). Without it the game crashes on "Preparing graphics" with error C2-12828-1.
+
 1. Start it
    Windows:  double-click "HLD Vita Builder.bat"
    macOS:    double-click "HLD Vita Builder.command"
@@ -16,7 +19,7 @@ You need Hyper Light Drifter on Steam. This kit contains no game files.
    To sign in with the Steam mobile app instead, start the builder with --qr.
 
 3. Wait
-   The first run takes 20-40 minutes. It downloads its tools (~250 MB), decompiles and translates the game scripts,
+   The first run takes 20-40 minutes. It downloads its tools (~300-340 MB), decompiles and translates the game scripts,
    and repacks the textures. Later runs reuse all of that.
 
 4. Copy it to your Vita
@@ -29,6 +32,13 @@ You need Hyper Light Drifter on Steam. This kit contains no game files.
    To do it later, double-click "Copy to Vita.bat" (Windows) or "Copy to Vita.command" (macOS) in this folder.
    Then, on the Vita, open VitaShell, go to ux0:data, press X on HyperLightDrifter.vpk to install it, and launch
    "Hyper Light Drifter". Your saves are never touched.
+
+Shader compiler
+   The game compiles its shaders on the Vita with Sony's libshacccg.suprx, which the firmware does not include.
+   Check in VitaShell for ur0:data/libshacccg.suprx (or ur0:data/external/libshacccg.suprx). If it is missing,
+   install ShaRKBR33D (github.com/Rinnegatamante/ShaRKBR33D, or the same option in VitaDB Downloader) and run it
+   with the Vita online: it downloads Sony's free PSM Runtime and installs the compiler. Then restart the Vita.
+   If it gets stuck downloading, try again later or on another network (the file comes from archive.org).
 
 The app you build contains code made from your copy of the game: do not share it, or the work/ folder.
 

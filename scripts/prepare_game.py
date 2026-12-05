@@ -123,14 +123,22 @@ def run_decompiler(data, names, listing, out, label, allow_failures=False):
     print(f"Decompiled {len(names) - len(missing)} scripts into {out.relative_to(ROOT).as_posix()}/.")
 
 
+# Bumped when build_texture_bundle.py packs pages differently, so an existing work/ folder repacks once.
+# 2: the palette pages (capes, region colours) and the Drifter's sprites stay lossless.
+TEXTURE_FORMAT = "2"
+
+
 def textures(data):
     vita = WORK / "vita"
     vita.mkdir(parents=True, exist_ok=True)
     bundle = vita / "textures.bin"
-    if not bundle.is_file():
+    stamp = vita / "textures.format"
+    current = stamp.read_text().strip() if stamp.is_file() else "1"
+    if not bundle.is_file() or current != TEXTURE_FORMAT:
         print("Packing texture pages into textures.bin (10-20 minutes)...", flush=True)
         subprocess.run([str(PYTHON), str(ROOT / "port" / "tools" / "build_texture_bundle.py"), str(data), str(bundle)],
                        check=True)
+        stamp.write_text(TEXTURE_FORMAT + "\n")
     pages = vita / "pagez"
     if not pages.is_dir() or len(list(pages.glob("*.hlz"))) < 150:
         print("Writing the multi-core page strips (pagez/)...", flush=True)
@@ -168,20 +176,61 @@ VIDEO_ARGS = ["-vf", "scale=960:540,pad=960:544:0:2:black,format=yuv420p", "-c:v
               "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart"]
 
 
+def ffmpeg_works(tool):
+    """True when this ffmpeg runs and has the H.264 encoder the conversion uses."""
+    try:
+        found = subprocess.run([str(tool), "-hide_banner", "-encoders"], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return found.returncode == 0 and b"libx264" in found.stdout
+
+
 def ffmpeg():
-    """HLD_FFMPEG, else the ffmpeg of the imageio-ffmpeg package in deps/venv, else one on the PATH."""
+    """An ffmpeg that converts the cinematics: HLD_FFMPEG, else the kit's own pinned build (deps/dependencies.json,
+    downloaded and checksummed into deps/ffmpeg/), else imageio-ffmpeg's, else one on the PATH. None if none runs."""
+    tried = []
     if os.environ.get("HLD_FFMPEG"):
-        return os.environ["HLD_FFMPEG"]
-    found = subprocess.run([str(PYTHON), "-c", "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"],
-                           capture_output=True, text=True)
-    if found.returncode == 0 and found.stdout.strip():
-        return found.stdout.strip()
-    return shutil.which("ffmpeg")
+        tried.append(Path(os.environ["HLD_FFMPEG"]))
+    try:
+        import bootstrap
+        name = bootstrap.host()
+        records = [t for t in bootstrap.MANIFEST["tools"] if t["host"] == name and t["kind"] == "ffmpeg"]
+        if records:
+            record = records[0]
+            target = DEPS / "ffmpeg" / record["file"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_file() and bootstrap.sha256(target) != record["sha256"]:
+                target.unlink()  # damaged or partly removed: fetched again (Windows cannot rename over it)
+            program = bootstrap.download(record["url"], target, record["sha256"])
+            if not WINDOWS:
+                program.chmod(0o755)
+            tried.append(program)
+    except (OSError, ValueError, SystemExit) as error:  # no network, or a download that failed its checksum
+        print(f"Could not download ffmpeg: {error}", flush=True)
+    try:
+        import imageio_ffmpeg  # in deps/venv, which the builder runs in
+        tried.append(Path(imageio_ffmpeg.get_ffmpeg_exe()))
+    except Exception:  # not installed, or its program is missing (removed by antivirus software, unusual system)
+        pass
+    if shutil.which("ffmpeg"):
+        tried.append(Path(shutil.which("ffmpeg")))
+    for tool in tried:
+        if ffmpeg_works(tool):
+            return tool
+    return None
 
 
 def videos():
-    """The intro, mid-game and ending cinematics as H.264 MP4 (work/vita/video/), for the Vita's video decoder."""
+    """The intro, mid-game and ending cinematics as H.264 MP4 (work/vita/video/), for the Vita's video decoder.
+    Stops the build when they cannot be made, unless HLD_NO_VIDEOS is set (the builder's --no-videos)."""
+    skip = bool(os.environ.get("HLD_NO_VIDEOS"))
     sources = sorted((WORK / "game" / "cttVideoPlayer").glob("*.webm"))
+    if len(sources) < 3:
+        if skip:
+            print("No cinematics in the game folder; building without them (--no-videos).", flush=True)
+            return
+        raise SystemExit("The game folder has no cttVideoPlayer/*.webm cinematics (the intro, mid-game and ending "
+                         "videos). Let Steam verify or re-download the game, or build without them: --no-videos.")
     out = WORK / "vita" / "video"
     todo = [s for s in sources if not (out / f"{s.stem}.mp4").is_file()
             or (out / f"{s.stem}.mp4").stat().st_mtime < s.stat().st_mtime]
@@ -189,13 +238,18 @@ def videos():
         return
     tool = ffmpeg()
     if tool is None:
-        print("No ffmpeg found: the cinematics are skipped on the Vita.")
-        return
+        if skip:
+            print("No working ffmpeg; building without the cinematics (--no-videos).", flush=True)
+            return
+        raise SystemExit("Could not get a working ffmpeg to convert the cinematics for the Vita. The builder downloads "
+                         "one into deps/ffmpeg; if that failed, check your internet connection, and allow the file in "
+                         "your antivirus software if it removed or blocked it. Then run the builder again (it carries "
+                         "on where it stopped). To build without the cinematics: --no-videos.")
     out.mkdir(parents=True, exist_ok=True)
     for source in todo:
         print(f"Converting the {source.stem} video for the Vita (a minute or two)...", flush=True)
         pending = out / f"{source.stem}.part.mp4"
-        subprocess.run([tool, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), *VIDEO_ARGS,
+        subprocess.run([str(tool), "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), *VIDEO_ARGS,
                         str(pending)], check=True)
         os.replace(pending, out / f"{source.stem}.mp4")
 

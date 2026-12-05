@@ -33,7 +33,8 @@ Expect bugs. If you hit one, open an issue with what you did and `ux0:data/hld-v
 You need:
 
 - **Hyper Light Drifter on Steam.**
-- **A hacked PS Vita** with VitaShell.
+- **A hacked PS Vita** with VitaShell and **the shader compiler `libshacccg.suprx`** (see
+  [The shader compiler](#the-shader-compiler-libshacccgsuprx); many Vita ports need it, so you may have it already).
 - **A Windows 10/11 PC or a Mac.**
 
 Then:
@@ -71,6 +72,25 @@ game's own prompt icons, so the downloads ship no game art.
 The builder kit holds the port's precompiled engine (no game code) and the tools to finish the build from your
 copy. It uses Python 3.12+ if installed and otherwise downloads its own. Every download it makes is pinned and
 checksummed.
+
+### The shader compiler (libshacccg.suprx)
+
+The port compiles the game's shaders on the Vita when it starts, with Sony's shader compiler `libshacccg.suprx`.
+The Vita's firmware doesn't include it, so it has to be installed once. Without it the game crashes on the
+**Preparing graphics** screen with error **C2-12828-1**.
+
+To check whether you have it, look in VitaShell for `ur0:data/libshacccg.suprx` (or
+`ur0:data/external/libshacccg.suprx`). If neither is there:
+
+1. Install [**ShaRKBR33D**](https://github.com/Rinnegatamante/ShaRKBR33D) (a VPK from its Releases page), or use
+   the same option in [VitaDB Downloader](https://github.com/Rinnegatamante/VitaDB-Downloader).
+2. Run it with the Vita connected to the internet. It downloads Sony's free PSM Runtime, extracts the compiler from
+   it and installs it to `ur0:data/libshacccg.suprx`.
+3. Restart the Vita, then launch Hyper Light Drifter.
+
+If ShaRKBR33D gets stuck downloading the PSM Runtime, try again later or on another network: the file comes from
+archive.org, which is sometimes slow. Some memory card setups (YAMT, for example) have trouble installing the PSM
+Runtime; see [issue #1](../../issues/1) and add what worked for you there.
 
 ## Controls
 

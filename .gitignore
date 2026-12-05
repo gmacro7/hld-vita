@@ -12,6 +12,7 @@ data.win
 /deps/vitasdk.extract/
 /deps/utmt/
 /deps/depotdownloader/
+/deps/ffmpeg/
 /deps/softfp-target/
 /deps/vitaGL/
 /deps/vitaGL-hldvm/

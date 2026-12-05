@@ -226,7 +226,11 @@ def main():
     parser.add_argument("--game", type=Path, help="the folder with the 2016 data.win (found or downloaded otherwise)")
     parser.add_argument("--qr", action="store_true", help="sign in to Steam with a QR code when downloading")
     parser.add_argument("--vita", help="copy everything to your Vita when done: its IP address (Wi-Fi) or 'usb'")
+    parser.add_argument("--no-videos", action="store_true",
+                        help="build without the cinematics if they cannot be converted (they are skipped on the Vita)")
     options = parser.parse_args()
+    if options.no_videos:
+        os.environ["HLD_NO_VIDEOS"] = "1"
     if sys.version_info < (3, 12):
         raise SystemExit("Python 3.12 or newer is required (the launchers download one if needed).")
     ensure_python_packages()

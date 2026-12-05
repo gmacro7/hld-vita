@@ -11,10 +11,14 @@ This copies, to ux0:data/hld-vm/:
   - the empty marker files that switch on the port's speedups
 and puts the VPK at ux0:data/HyperLightDrifter.vpk. Install it with VitaShell (open ux0:data, press X on the VPK).
 
-Files already on the Vita with the same size are skipped, so re-running after a rebuild only sends what changed.
+Files already on the Vita with the same contents are skipped, so re-running after a rebuild only sends what changed
+(a checksum list, hld-install-manifest.json, is kept next to them; a rebuilt file of the same size is still sent).
 Your saves (*.sav, HLD_BACKUPS) are never touched.
 """
 import argparse
+import hashlib
+import io
+import json
 import os
 import shutil
 import string
@@ -37,6 +41,61 @@ FEATURES = ("archive-audio-reads", "builtin-mask-overlap", "collision-target-vie
             "native-direct-instance-ids", "defer-loop-length", "native-enemy-shadow", "native-trails")
 
 
+MANIFEST = "hld-install-manifest.json"
+HASH_CACHE = ROOT / "work" / "install-hashes.json"
+
+
+class Checksums:
+    """SHA-256 of each game file, cached by size and modification time so unchanged files are not hashed again.
+    The installed copy's checksums live in MANIFEST on the Vita; a file is skipped only when the manifest says the
+    Vita already has these contents. With no manifest yet (an install by an older version), a file of the same size
+    is taken as current once, as before, and recorded."""
+
+    def __init__(self, installed_text):
+        try:
+            self.cache = json.loads(HASH_CACHE.read_text())
+        except (OSError, ValueError):
+            self.cache = {}
+        try:
+            self.installed = json.loads(installed_text) if installed_text else None
+        except ValueError:
+            self.installed = None
+        self.recorded = dict(self.installed or {})
+
+    def of(self, source):
+        stat = source.stat()
+        key = str(source.resolve())
+        entry = self.cache.get(key)
+        if entry and entry[0] == stat.st_size and entry[1] == stat.st_mtime_ns:
+            return entry[2]
+        digest = hashlib.sha256()
+        with source.open("rb") as stream:
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(block)
+        self.cache[key] = [stat.st_size, stat.st_mtime_ns, digest.hexdigest()]
+        return digest.hexdigest()
+
+    def current(self, relative, source, installed_size):
+        """True when the Vita's copy (of installed_size bytes, None if missing) already matches source."""
+        if installed_size != source.stat().st_size:
+            return False
+        if self.installed is None:
+            self.recorded[relative] = self.of(source)
+            return True
+        return self.installed.get(relative) == self.of(source)
+
+    def sent(self, relative, source):
+        self.recorded[relative] = self.of(source)
+
+    def text(self):
+        try:
+            HASH_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            HASH_CACHE.write_text(json.dumps(self.cache))
+        except OSError:
+            pass
+        return json.dumps(self.recorded, indent=0, sort_keys=True)
+
+
 def mkdirs(ftp, made, path):
     parts = path.strip("/").split("/")
     for i in range(1, len(parts) + 1):
@@ -50,23 +109,37 @@ def mkdirs(ftp, made, path):
         made.add(directory)
 
 
-def upload(ftp, source, destination):
+def upload(ftp, source, destination, checksums=None, relative=None):
     size = source.stat().st_size
     try:
-        if ftp.size(destination) == size:
+        installed = ftp.size(destination)
+    except error_perm:
+        installed = None
+    if checksums is not None:
+        if checksums.current(relative, source, installed):
             return False
-    except error_perm:
-        pass
-    partial = destination + ".part"
-    with source.open("rb") as stream:
-        ftp.storbinary("STOR " + partial, stream, blocksize=1 << 18)
-    if ftp.size(partial) != size:
-        raise SystemExit(f"Transfer size mismatch for {destination}")
-    try:
-        ftp.delete(destination)
-    except error_perm:
-        pass
-    ftp.rename(partial, destination)
+    elif installed == size:
+        return False
+    if size > 64_000_000:
+        # Large files (data.win, textures.bin) are written in place: a memory card often lacks room for a second copy.
+        # An interrupted transfer leaves a file of the wrong size, which the next run sends again.
+        with source.open("rb") as stream:
+            ftp.storbinary("STOR " + destination, stream, blocksize=1 << 18)
+        if ftp.size(destination) != size:
+            raise SystemExit(f"Transfer size mismatch for {destination}; run the install again")
+    else:
+        partial = destination + ".part"
+        with source.open("rb") as stream:
+            ftp.storbinary("STOR " + partial, stream, blocksize=1 << 18)
+        if ftp.size(partial) != size:
+            raise SystemExit(f"Transfer size mismatch for {destination}")
+        try:
+            ftp.delete(destination)
+        except error_perm:
+            pass
+        ftp.rename(partial, destination)
+    if checksums is not None:
+        checksums.sent(relative, source)
     return True
 
 
@@ -82,7 +155,11 @@ def game_files():
     if (vita / "room-sounds.txt").is_file():
         files += [(vita / "room-sounds.txt", "room-sounds.txt")]
     files += [(p, f"pagez/{p.name}") for p in sorted((vita / "pagez").glob("*.hlz"))]
-    files += [(p, f"video/{p.name}") for p in sorted((vita / "video").glob("*.mp4"))]
+    videos = sorted((vita / "video").glob("*.mp4"))
+    if len(videos) < 3:
+        print("WARNING: the cinematics (work/vita/video/*.mp4) were not made, so the intro, mid-game and ending videos "
+              "will be skipped on the Vita. Run the builder again to convert them.", flush=True)
+    files += [(p, f"video/{p.name}") for p in videos]
     empty = ROOT / "build" / ".empty"
     empty.parent.mkdir(exist_ok=True)
     empty.write_bytes(b"")
@@ -133,20 +210,24 @@ def install_usb(card):
     files = game_files()
     package = newest_package()
     target = card / "data" / "hld-vm"
+    manifest = target / MANIFEST
+    checksums = Checksums(manifest.read_text() if manifest.is_file() else None)
     copied = 0
     for index, (source, relative) in enumerate(files, 1):
         destination = target / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.is_file() and destination.stat().st_size == source.stat().st_size:
+        if checksums.current(relative, source, destination.stat().st_size if destination.is_file() else None):
             continue
         if source.stat().st_size > 16_000_000:
             print(f"Copying {relative} ({source.stat().st_size / 1e6:.0f} MB)...", flush=True)
         partial = destination.with_name(destination.name + ".part")
         shutil.copyfile(source, partial)
         os.replace(partial, destination)
+        checksums.sent(relative, source)
         copied += 1
         if index % 250 == 0 or index == len(files):
             print(f"{index}/{len(files)} game files checked, {copied} copied", flush=True)
+    manifest.write_text(checksums.text())
     print(f"Copying {package.name}...", flush=True)
     shutil.copyfile(package, card / "data" / "HyperLightDrifter.vpk")
     print("Done. Eject the card on your computer first (Windows: Safely Remove; Mac: Eject), press O on the Vita to "
@@ -162,17 +243,24 @@ def install_ftp(host, port):
         ftp.login()
         ftp.voidcmd("TYPE I")
         mkdirs(ftp, made, DESTINATION)
+        installed_manifest = io.BytesIO()
+        try:
+            ftp.retrbinary(f"RETR {DESTINATION}/{MANIFEST}", installed_manifest.write)
+        except error_perm:
+            installed_manifest = None
+        checksums = Checksums(installed_manifest.getvalue().decode() if installed_manifest else None)
         sent = 0
         for index, (source, relative) in enumerate(files, 1):
             destination = f"{DESTINATION}/{relative}"
             mkdirs(ftp, made, destination.rsplit("/", 1)[0])
             if source.stat().st_size > 16_000_000:
                 print(f"Uploading {relative} ({source.stat().st_size / 1e6:.0f} MB)...", flush=True)
-            sent += upload(ftp, source, destination)
+            sent += upload(ftp, source, destination, checksums, relative)
             if index % 250 == 0 or index == len(files):
                 print(f"{index}/{len(files)} game files checked, {sent} sent", flush=True)
         print(f"Uploading {package.name}...", flush=True)
-        upload(ftp, package, "/ux0:/data/HyperLightDrifter.vpk")
+        upload(ftp, package, "/ux0:/data/HyperLightDrifter.vpk", checksums, "../HyperLightDrifter.vpk")
+        ftp.storbinary(f"STOR {DESTINATION}/{MANIFEST}", io.BytesIO(checksums.text().encode()))
     print("Done. On the Vita: VitaShell > ux0:data > HyperLightDrifter.vpk > X to install, then launch it.")
 
 

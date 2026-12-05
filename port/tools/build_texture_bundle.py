@@ -52,11 +52,44 @@ def extract_atlas(data):
             count, = struct.unpack_from("<I", data, start)
             pointers = struct.unpack_from(f"<{count}I", data, start + 4)
             offsets = [struct.unpack_from("<I", data, p + 4)[0] for p in pointers]
-            if count != 150 or offsets != sorted(offsets) or not start < offsets[0] < offsets[-1] < end:
+            # The 2016 game has 150 pages; data with added sprites may have more.
+            if count < 150 or offsets != sorted(offsets) or not start < offsets[0] < offsets[-1] < end:
                 raise ValueError("Unexpected 2016 atlas layout")
-            return zip(offsets, offsets[1:] + [end])
+            return list(zip(offsets, offsets[1:] + [end]))
         at = end
     raise ValueError("No TXTR chunk")
+
+
+# The game reads exact colours back from a few sprites (surface_getpixel after drawing them): the cape, sword and
+# Drifter palettes and the room background colours. shd_CharPaletteSwap then recolours only pixels within 0.1 (25/255)
+# of those colours. BC3 moves single pixels by up to 138, so the cape palette, the region colours and the matching
+# Drifter pixels came out wrong (blue capes with red patches). The pages that hold them stay lossless.
+SAMPLED_SPRITES = {"spr_uiCapeIcon", "spr_UiSwordIcon", "spr_DrifterPalette", "spr_AltDrifterCape", "spr_BgColors",
+                   "spr_HalFadeCols"}
+PALETTE_PREFIXES = ("spr_Char",)  # the Drifter's own sprites, drawn through the palette swap
+
+
+def lossless_pages(data):
+    """Texture page numbers that hold a sampled sprite or one of the Drifter's sprites."""
+    at = 8
+    chunks = {}
+    while at + 8 <= len(data):
+        tag, size = struct.unpack_from("<4sI", data, at)
+        chunks[tag] = at + 8
+        at += 8 + size
+    start = chunks[b"SPRT"]
+    count, = struct.unpack_from("<I", data, start)
+    pages = set()
+    for pointer in struct.unpack_from(f"<{count}I", data, start + 4):
+        name_at, = struct.unpack_from("<I", data, pointer)
+        length, = struct.unpack_from("<I", data, name_at - 4)
+        name = bytes(data[name_at:name_at + length]).decode("utf-8", "replace")
+        if name not in SAMPLED_SPRITES and not name.startswith(PALETTE_PREFIXES):
+            continue
+        frames, = struct.unpack_from("<I", data, pointer + 56)
+        for item in struct.unpack_from(f"<{frames}I", data, pointer + 60):
+            pages.add(struct.unpack_from("<H", data, item + 20)[0])
+    return pages
 
 
 def main():
@@ -70,11 +103,13 @@ def main():
     png_pages = 0
     sys.path.insert(0, str(ROOT / "scripts"))
     from progress import Bar
-    bar = Bar(150, "texture pages repacked")
     with source.open("rb") as wad, mmap.mmap(wad.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        pages = extract_atlas(data)
+        keep = lossless_pages(data)
+        bar = Bar(len(pages), "texture pages repacked")
         with staged.open("wb") as stream:
-            stream.write(struct.pack("<I", 150))
-            for page, (start, end) in enumerate(extract_atlas(data)):
+            stream.write(struct.pack("<I", len(pages)))
+            for page, (start, end) in enumerate(pages):
                 png = data[start:end]
                 image = Image.open(io.BytesIO(png)).convert("RGBA")
                 width, height = image.size
@@ -92,7 +127,7 @@ def main():
                 weight = max(1, alpha.sum(dtype=np.int64) * 3)
                 visible_mae = (delta[:, :, :3] * alpha[:, :, None].astype(np.int32)).sum() / weight
                 alpha_mae = delta[:, :, 3].mean()
-                if visible_mae > 6 or alpha_mae > 1:
+                if page in keep or visible_mae > 6 or alpha_mae > 1:
                     png_pages += 1
                     payload = png
                 else:
@@ -103,7 +138,7 @@ def main():
                 bar.update(page + 1)
     bar.finish(False)
     staged.replace(output)
-    print(f"{output.name} ready: {output.stat().st_size:,} bytes, {150-png_pages} BC3, {png_pages} original PNG", flush=True)
+    print(f"{output.name} ready: {output.stat().st_size:,} bytes, {len(pages)-png_pages} BC3, {png_pages} original PNG", flush=True)
 
 
 if __name__ == "__main__":

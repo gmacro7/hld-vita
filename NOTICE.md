@@ -33,6 +33,7 @@ the commit you built satisfies that for the parts in it.
 | vitaGL | fetched to `deps/vitaGL` | LGPL-2.1 |
 | VitaSDK and its softfp library layer | fetched to `deps/` | Their own licences (mostly GPL/LGPL/BSD/MIT toolchain and libraries) |
 | UndertaleModTool CLI (used only on your computer to decompile your copy) | fetched to `deps/utmt` | GPL-3.0 |
+| FFmpeg (static builds from the imageio-binaries project; used only on your computer to convert the cinematics) | fetched to `deps/ffmpeg` | GPL (includes libx264) |
 
 Nothing under `deps/` except the scripts, the dependency manifest and `deps/bc3/` is part of this repository; the
 rest is downloaded at the pinned versions listed in `deps/dependencies.json`.
