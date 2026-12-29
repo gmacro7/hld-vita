@@ -287,6 +287,71 @@ def with_stream_ahead(code):
     return code + HELPER
 
 
+# A stream has four queued buffers, 0.28-0.37 s. While a room loads the game thread is busy for up to several seconds
+# (sprite_add, texture pages in the first draw) and queued no update, so the music ran dry. Now, when no update has been
+# queued for HLD_FEED_USEC and the game thread has not taken the audio back with hldAudioFence, the worker updates again.
+# It passes the time that really went by, so fades and the positions of silent layers stay with the music.
+KEEP_FED = r"""// Streams kept fed through a stall (stream_ahead_source).
+#include <psp2/kernel/error.h>
+#define HLD_FEED_USEC 60000
+static SceKernelLwMutexWork hldFeedLock __attribute__((aligned(8)));
+static bool hldFeedReady;
+static volatile bool hldMainOwnsAudio = true;
+static uint64_t hldLastAudioUpdate;  // written by the thread that owns the audio
+static unsigned hldFedSinceUpdate;
+
+static float hldSinceAudioUpdate(void) {
+    const float dt = (float) ((nowNanos() - hldLastAudioUpdate) * 1e-9);
+    return dt > 0.1f ? 0.1f : dt;
+}
+// Main thread, owning the audio: the time a normal update has to pass on; after feeding only what is left of it.
+static float hldAudioDelta(float dt) {
+    if (hldFedSinceUpdate == 0) return dt;
+    hldFedSinceUpdate = 0;
+    return hldSinceAudioUpdate();
+}
+static void hldTakeAudio(void) {
+    if (!hldFeedReady) return;
+    sceKernelLockLwMutex(&hldFeedLock, 1, NULL);
+    __atomic_store_n(&hldMainOwnsAudio, true, __ATOMIC_RELEASE);
+    sceKernelUnlockLwMutex(&hldFeedLock, 1);
+}
+// Audio worker: waits for the next queued update, feeding the streams while none comes. False on a wait error.
+static bool hldNextAudioJob(void) {
+    for (;;) {
+        SceUInt timeout = HLD_FEED_USEC;
+        const int result = sceKernelWaitSema(audioUpdateStart, 1, hldFeedReady ? &timeout : NULL);
+        if (result >= 0) return true;
+        if (result != (int) SCE_KERNEL_ERROR_WAIT_TIMEOUT) return false;
+        sceKernelLockLwMutex(&hldFeedLock, 1, NULL);
+        AudioSystem* audio = __atomic_load_n(&audioJob.audio, __ATOMIC_ACQUIRE);
+        if (!__atomic_load_n(&hldMainOwnsAudio, __ATOMIC_ACQUIRE) && audio != nullptr && audioJobSucceeded) {
+            const float dt = hldSinceAudioUpdate();
+            hldLastAudioUpdate = nowNanos();
+            audio->vtable->update(audio, dt);
+            ++hldFedSinceUpdate;
+        }
+        sceKernelUnlockLwMutex(&hldFeedLock, 1);
+    }
+}
+"""
+
+# The game thread, before something slow that touches no audio: give the audio to the worker until the next fence.
+KEEP_FED_REST = r"""bool hldQueueAudioUpdate(Runner* runner, float dt);
+bool hldAudioLoading;  // from a room change until the next frame's own update
+void hldAudioRest(Runner* runner) {
+    if (audioUpdatePending || !hldFeedReady || hldLastAudioUpdate == 0) return;
+    const float dt = hldSinceAudioUpdate();
+    hldFedSinceUpdate = 0;
+    if (hldQueueAudioUpdate(runner, dt)) hldFedSinceUpdate = 1;  // the frame's own update passes on only the rest
+}
+// Before an event of a room that is loading: the events before it may have taken the audio back to play a sound.
+void hldAudioRestLoading(Runner* runner) {
+    if (!audioUpdatePending && nowNanos() - hldLastAudioUpdate > HLD_FEED_USEC * 1000ull) hldAudioRest(runner);
+}
+"""
+
+
 def with_stream_ahead_worker(code):
     """native_platform.c, the audio worker (deferred variant)."""
     code = replace_once(code, "static bool audioWorkerContextUnavailable;",
@@ -311,4 +376,22 @@ def with_stream_ahead_worker(code):
     code = replace_once(code, "        __atomic_store_n(&audioJob.audio, nullptr, __ATOMIC_RELEASE);",
                         "        __atomic_store_n(&audioJob.audio, nullptr, __ATOMIC_RELEASE);\n"
                         "        __atomic_store_n(&audioAheadStop, true, __ATOMIC_RELEASE);")
+    # Keep the streams fed through a long stall (see KEEP_FED).
+    code = replace_once(code, "static int runAudioUpdateWorker(SceSize size, void* args) {",
+                        KEEP_FED + "\nstatic int runAudioUpdateWorker(SceSize size, void* args) {")
+    code = replace_once(code, "    while (sceKernelWaitSema(audioUpdateStart, 1, NULL) >= 0) {",
+                        "    while (hldNextAudioJob()) {")
+    code = replace_once(code, "            audio->vtable->update(audio, audioJob.dt);\n            audioJobNanos",
+                        "            hldLastAudioUpdate = start;\n"
+                        "            audio->vtable->update(audio, audioJob.dt);\n            audioJobNanos")
+    code = replace_once(code, "    audioJob.dt = dt;", "    audioJob.dt = hldAudioDelta(dt);")
+    code = replace_once(code, "    audioUpdatePending = sceKernelSignalSema(audioUpdateStart, 1) >= 0;",
+                        "    __atomic_store_n(&hldMainOwnsAudio, false, __ATOMIC_RELEASE);\n"
+                        "    audioUpdatePending = sceKernelSignalSema(audioUpdateStart, 1) >= 0;")
+    code = replace_once(code, "    audioWaitNanos += nowNanos() - beforeWait;",
+                        "    hldTakeAudio();\n    audioWaitNanos += nowNanos() - beforeWait;")
+    code = replace_once(code, "static void closeAudioUpdateWorker(void) {", KEEP_FED_REST + "\nstatic void closeAudioUpdateWorker(void) {")
+    code = replace_once(code, "    if (audioUpdateStart >= 0 && audioUpdateDone >= 0) {",
+                        "    hldFeedReady = sceKernelCreateLwMutex(&hldFeedLock, \"HldFeedLock\", 0, 0, NULL) >= 0;\n"
+                        "    if (audioUpdateStart >= 0 && audioUpdateDone >= 0) {")
     return code

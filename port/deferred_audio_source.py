@@ -36,6 +36,10 @@ def with_deferred_audio_loop(code):
                 runner->audioSystem->vtable->update(runner->audioSystem, dt);
                 audioTotal += nowNanos() - audioStart;"""
     code = replace(code, original, """                extern bool hldQueueAudioUpdate(Runner* runner, float dt);
+                extern void hldAudioFence(void);
+                extern bool hldAudioLoading __attribute__((weak));
+                hldAudioFence();  // a room change in this step may have left the audio with the worker
+                if (&hldAudioLoading != nullptr) hldAudioLoading = false;
                 if (!shouldRender || !hldQueueAudioUpdate(runner, dt)) {
                     uint64_t audioStart = nowNanos();
                     runner->audioSystem->vtable->update(runner->audioSystem, dt);
@@ -59,5 +63,9 @@ def with_deferred_audio_builtins(code):
 
 
 def with_deferred_audio_runner(code):
+    anchor = "static void Runner_executeResolvedEvent(Runner* runner, Instance* instance, Instance* other, int32_t eventType, " \
+             "int32_t eventSubtype, int32_t codeId, int32_t ownerObjectIndex) {"
+    code = replace(code, anchor, "extern bool hldAudioLoading __attribute__((weak));\nvoid hldAudioRestLoading(Runner* runner) __attribute__((weak));\n" +
+                   anchor + "\n    if (&hldAudioLoading != nullptr && hldAudioLoading) hldAudioRestLoading(runner);")
     anchor = "void Runner_setPaused(Runner* runner, bool paused) {"
     return replace(code, anchor, anchor + "\n    extern void hldAudioFence(void);\n    hldAudioFence();")
