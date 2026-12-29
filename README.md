@@ -136,10 +136,13 @@ If you would rather use Steam itself:
 
 Either way, the file is checked to be exactly this build (612,369,518 bytes, SHA-256 `8dcc8b53…f69`) before use.
 
-## Building from source (macOS)
+## Building from source (macOS or Linux)
 
 For working on the port itself. You need macOS (Apple silicon or Intel) with Python 3.12+ and a C compiler. Run
 `xcode-select --install`, then `brew install cmake ninja pkg-config`. You also need `git` and `make`.
+
+Linux x86_64 works too, from source only (there is no Linux builder kit): install Python 3.12+, a C compiler, `git`,
+`make`, `cmake`, `ninja`, `pkg-config` and `ffmpeg`. On either system, clone into a folder whose full path has no spaces.
 
 ```sh
 git clone https://github.com/gmacro7/hld-vita.git && cd hld-vita
