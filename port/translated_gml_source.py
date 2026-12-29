@@ -131,6 +131,9 @@ static const int32_t* hldBindParents(DataWin* dataWin) {
 
 
 def with_translated_gml(code, entries, stats=False):
+    from native_scenery_loop_source import ENTRY as SCENERY_ENTRY, enabled as scenery_pass
+    if not scenery_pass():  # the interpreter's own fast paths then run this event
+        entries = [entry for entry in entries if entry != SCENERY_ENTRY]
     assert OBJECT_ANCESTRY.count("\n") == COMPACT_ANCESTRY.count("\n")
     code = replace_once(code, OBJECT_ANCESTRY, COMPACT_ANCESTRY) + BIND_PARENTS
     win = DataWin()
