@@ -13,7 +13,10 @@ reads twelve variables of every instance (4.9 ms), so it runs while a room start
 changes, and after a read met something else, not every frame.
 
 HLDC_SCENERY_PASS=0 turns it off and leaves the event to the interpreter: translated without the pass, it is slower
-than the interpreter's fast paths. HLDC_SCENERY_CHECK=1 builds a checking version: the original loop and the native
+than the interpreter's fast paths. Most of the walk was waiting for memory: each instance's flags, variable table address and variables are asked for a few
+instances ahead (East Lab: 2.3 -> 1.6 ms).
+
+HLDC_SCENERY_CHECK=1 builds a checking version: the original loop and the native
 pass take turns, 300 frames each, and hld_scenery_check recomputes what either should have produced (group flags,
 visibility, the seven lists) and logs any difference.
 """
@@ -281,7 +284,17 @@ RValue hldSceneryPass(VMContext* ctx, RValue* args, int32_t argCount) {
         const int32_t n = frame->instanceCount;
         for (int32_t i = 0; i < n; ++i) {
             Instance* s = list[i];
-            if (i + 6 < n) __builtin_prefetch(list[i + 6]);
+            // Three memory lines per instance, asked for in time: its flags, its variables' address, the variables.
+            if (i + 8 < n) { __builtin_prefetch(list[i + 8]); __builtin_prefetch(&list[i + 8]->selfVars); }
+            if (i + 4 < n) {
+                const Instance* soon = list[i + 4];
+                const HldScLayout* ready = &hldScLayouts[(((uintptr_t) soon->selfVars.shape >> 4) ^ ((uintptr_t) soon->selfVars.shape >> 10)) & 63u];
+                if (ready->shape == soon->selfVars.shape && ready->shape != nullptr && ready->slot[HLD_SF_DEACTIVATE] >= 0) {
+                    __builtin_prefetch(&soon->selfVars.entries[ready->slot[HLD_SF_DEACTIVATE]]);
+                    if (((int32_t) soon->instanceId & 3) == wanted && ready->slot[HLD_SF_X2] >= 0)
+                        __builtin_prefetch(&soon->selfVars.entries[ready->slot[HLD_SF_X2]]);
+                }
+            }
             if (i > 0 && !s->active) continue;
             const HldScLayout* layout = hldScLayout(s);
             GMLReal off;
