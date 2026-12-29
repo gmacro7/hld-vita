@@ -16,6 +16,30 @@ HLDC_PART_SOURCES = []
 KIT = {}  # what the player kit needs from this build (HLDC_EXPORT_KIT, kit_export.py)
 
 
+def translated_part_key(source, argv, depfile, directory):
+    """What a translated part's object depends on: its source, the compiler and its command, the recorded profile it
+    uses, and every header it read (from the last compile's dependency file). None when that file is missing."""
+    import hashlib
+    if not depfile.is_file():
+        return None
+    digest = hashlib.sha256("\0".join([source, *map(str, argv)]).encode())
+    compiler = (Path(directory) / str(argv[0])).resolve()
+    if compiler.is_file():
+        digest.update(f"{compiler.stat().st_size} {compiler.stat().st_mtime_ns}".encode())
+    names = shlex.split(depfile.read_text().replace("\\\n", " ").partition(": ")[2])
+    files = [Path(directory) / name for name in names[1:]]  # the first is the source itself
+    for flag in map(str, argv):
+        if flag.startswith("-fprofile-use="):
+            profile = Path(directory) / flag.partition("=")[2]
+            files += sorted(profile.rglob("*.gcda")) if profile.is_dir() else [profile]
+    for file in files:
+        try:
+            digest.update(file.read_bytes())
+        except OSError:
+            return None
+    return digest.hexdigest()
+
+
 def portable_vm_source(generated):
     from portable_vm_source import portable_vm_source as generate, PART_SOURCES
     generated = generate(generated)
@@ -1782,7 +1806,7 @@ bool hldShadowProbeHits(Runner* runner, Instance* instance, const RValue* platfo
             base += [f"-fprofile-use={Path(pgo).resolve()}", "-fprofile-partial-training", f"-fprofile-prefix-path={out}",
                      "-Wno-missing-profile", "-Wno-coverage-mismatch"]
         KIT["part_argv"] = list(base)
-        running = []
+        running, stamps = [], []
         for number, part_source in enumerate(HLDC_PART_SOURCES):
             part = out / f"hldc-part-{number}.c"
             part.write_text(part_source)
@@ -1794,6 +1818,14 @@ bool hldShadowProbeHits(Runner* runner, Instance* instance, const RValue* platfo
             part_argv[part_argv.index("-o") + 1] = str(target)
             part_argv[part_argv.index("-MF") + 1] = str(target.with_suffix(".d"))
             HLDC_PART_OBJECTS.append(str(target))
+            # An object whose source, compiler, command, profile and headers are unchanged since the last build is kept.
+            stamp = target.with_suffix(".sha256")
+            key = translated_part_key(part_source, part_argv, target.with_suffix(".d"), compile_directory)
+            if key is not None and target.is_file() and stamp.is_file() and stamp.read_text() == key:
+                print(f"Translated part {number} unchanged, kept", flush=True)
+                continue
+            stamp.unlink(missing_ok=True)
+            stamps.append((part_source, part_argv, target.with_suffix(".d"), stamp))
             running.append(subprocess.Popen(part_argv, cwd=compile_directory))
             if len(running) >= (os.cpu_count() or 4):
                 if running.pop(0).wait() != 0:
@@ -1801,6 +1833,8 @@ bool hldShadowProbeHits(Runner* runner, Instance* instance, const RValue* platfo
         for process in running:
             if process.wait() != 0:
                 raise RuntimeError("translated part failed to compile")
+        for part_source, part_argv, depfile, stamp in stamps:
+            stamp.write_text(translated_part_key(part_source, part_argv, depfile, compile_directory) or "")
     return original, str(obj)
 
 
