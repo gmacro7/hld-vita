@@ -7,6 +7,9 @@ Usage: make-page-strips.py data.win out_dir [--strips 12]"""
 
 import argparse
 import io
+import mmap
+import multiprocessing
+import os
 import struct
 import sys
 from pathlib import Path
@@ -15,40 +18,28 @@ import lz4.block
 import numpy as np
 from PIL import Image
 
-parser = argparse.ArgumentParser()
-parser.add_argument("data")
-parser.add_argument("out")
-parser.add_argument("--strips", type=int, default=12)
-parser.add_argument("--plain", action="store_true", help="HLZ1: rows stored as is")
-parser.add_argument("--min-saving", type=int, default=40 << 10,
-                    help="HLZ3: a strip is stored filtered only when that saves at least this many bytes")
-options = parser.parse_args()
 
-data = Path(options.data).read_bytes()
-chunks, offset = {}, 8
-while offset < len(data):
-    name = data[offset:offset + 4].decode()
-    size = struct.unpack_from("<I", data, offset + 4)[0]
-    chunks[name] = offset + 8
-    offset += 8 + size
-txtr = chunks["TXTR"]
-count = struct.unpack_from("<I", data, txtr)[0]
-out = Path(options.out)
-out.mkdir(parents=True, exist_ok=True)
-total = 0
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from progress import Bar  # noqa: E402
-bar = Bar(count, "page strips written")
-for page in range(count):
-    bar.update(page)
-    entry = struct.unpack_from("<I", data, txtr + 4 + 4 * page)[0]
-    blob = struct.unpack_from("<I", data, entry + 4)[0]
-    end = data.index(b"IEND", blob) + 8
-    png = data[blob:end]
+def find_pages(data):
+    offset = 8
+    while offset < len(data):
+        name, size = struct.unpack_from("<4sI", data, offset)
+        if name == b"TXTR":
+            count = struct.unpack_from("<I", data, offset + 8)[0]
+            return struct.unpack_from(f"<{count}I", data, offset + 12)
+        offset += 8 + size
+    raise SystemExit("No TXTR chunk")
+
+
+def write_page(job):
+    """Convert one page in a worker process; returns the size written, or None for a page that is not 8-bit RGBA."""
+    page, entry, options = job
+    with open(options.data, "rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        blob = struct.unpack_from("<I", data, entry + 4)[0]
+        end = data.find(b"IEND", blob) + 8
+        png = data[blob:end]
     width, height, depth, colour, _, _, interlace = struct.unpack_from(">IIBBBBB", png, 16)
     if (depth, colour, interlace) != (8, 6, 0):
-        print(f"page {page}: not 8-bit RGBA, skipped", file=sys.stderr)
-        continue
+        return None
     image = Image.open(io.BytesIO(png))
     assert image.mode == "RGBA" and image.size == (width, height)
     raw = image.tobytes()
@@ -71,7 +62,37 @@ for page in range(count):
         header.append(struct.pack("<III", first, n | flag, len(block)))
         blocks.append(block)
     body = (b"HLZ1" if options.plain else b"HLZ3") + struct.pack("<III", width, height, len(blocks)) + b"".join(header) + b"".join(blocks)
-    (out / f"p{page:03d}.hlz").write_bytes(body)
-    total += len(body)
-bar.finish(False)
-print(f"wrote {count} pages, {total / 2**20:.0f} MB")
+    (Path(options.out) / f"p{page:03d}.hlz").write_bytes(body)
+    return len(body)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("data")
+    parser.add_argument("out")
+    parser.add_argument("--strips", type=int, default=12)
+    parser.add_argument("--plain", action="store_true", help="HLZ1: rows stored as is")
+    parser.add_argument("--min-saving", type=int, default=40 << 10,
+                        help="HLZ3: a strip is stored filtered only when that saves at least this many bytes")
+    parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1), help="pages converted at the same time")
+    options = parser.parse_args()
+
+    with open(options.data, "rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        entries = find_pages(data)
+    Path(options.out).mkdir(parents=True, exist_ok=True)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    from progress import Bar
+    bar = Bar(len(entries), "page strips written")
+    total = 0
+    with multiprocessing.Pool(options.jobs) as pool:
+        for page, size in enumerate(pool.imap(write_page, [(n, entry, options) for n, entry in enumerate(entries)])):
+            if size is None:
+                print(f"page {page}: not 8-bit RGBA, skipped", file=sys.stderr)
+            total += size or 0
+            bar.update(page + 1)
+    bar.finish(False)
+    print(f"wrote {len(entries)} pages, {total / 2**20:.0f} MB")
+
+
+if __name__ == "__main__":
+    main()
