@@ -10,6 +10,8 @@ Everything made here comes from your own game files and stays in work/ (git-igno
   work/game          -> a link to your game folder (nothing is copied)
   work/decompiled/   -> the game scripts the port translates to C, decompiled from your data.win
   work/vita/textures.bin, work/vita/pagez/  -> the texture pages repacked for the Vita
+  work/vita/texturez.bin                  -> the same pages compressed, which the Vita loads several times faster
+  work/vita/layers/                       -> the rooms' pictures in the same fast format
   work/vita/room-sounds.txt               -> which sound effects each room can play (loaded ahead of time)
   work/vita/video/*.mp4                   -> the game's cinematics, converted for the Vita's video decoder
 
@@ -145,6 +147,21 @@ def textures(data):
         subprocess.run([str(PYTHON), str(ROOT / "port" / "tools" / "make_page_strips.py"), str(data), str(pages)],
                        check=True)
 
+    packed = vita / "texturez.bin"
+    if not packed.is_file() or packed.stat().st_mtime < bundle.stat().st_mtime:
+        print("Compressing the texture pages (texturez.bin)...", flush=True)
+        subprocess.run([str(PYTHON), str(ROOT / "port" / "tools" / "make_packed_textures.py"), str(bundle), str(pages),
+                        str(packed)], check=True)
+
+
+def layers():
+    """The rooms' pictures (<Region>/*.png) as strips the Vita decodes on several cores."""
+    game, out = WORK / "game", WORK / "vita" / "layers"
+    if out.is_dir() and len(list(out.glob("*/*.hlz"))) >= len(list(game.glob("*/*.png"))):
+        return
+    print("Writing the rooms' pictures in the fast format (layers/)...", flush=True)
+    subprocess.run([str(PYTHON), str(ROOT / "port" / "tools" / "make_layer_strips.py"), str(game), str(out)], check=True)
+
 
 def vita_icons(data):
     """The Vita button prompt icons (L/R badges, D-pad left/right), cut from your data.win's own prompt sprites."""
@@ -272,6 +289,7 @@ def main():
     link_game(folder)
     decompile(data)
     textures(data)
+    layers()
     vita_icons(data)
     room_sounds(data)
     videos()

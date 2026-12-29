@@ -7,7 +7,7 @@ Usage: python3 scripts/install.py <vita-ip> [--port 1337]     Wi-Fi: start FTP o
 
 This copies, to ux0:data/hld-vm/:
   - your game's files (data.win, music and sounds, level files, text files) from work/game
-  - textures.bin and pagez/ from work/vita
+  - textures.bin, texturez.bin and the rooms' pictures (layers/) from work/vita
   - the empty marker files that switch on the port's speedups
 and puts the VPK at ux0:data/HyperLightDrifter.vpk. Install it with VitaShell (open ux0:data, press X on the VPK).
 
@@ -154,7 +154,12 @@ def game_files():
     files += [(vita / "textures.bin", "textures.bin")]
     if (vita / "room-sounds.txt").is_file():
         files += [(vita / "room-sounds.txt", "room-sounds.txt")]
-    files += [(p, f"pagez/{p.name}") for p in sorted((vita / "pagez").glob("*.hlz"))]
+    if (vita / "texturez.bin").is_file():  # holds everything in pagez/, which is then not needed on the Vita
+        files += [(vita / "texturez.bin", "texturez.bin")]
+    else:
+        files += [(p, f"pagez/{p.name}") for p in sorted((vita / "pagez").glob("*.hlz"))]
+    # Each room picture's fast version sits next to its PNG.
+    files += [(p, f"{p.parent.name}/{p.name}") for p in sorted((vita / "layers").glob("*/*.hlz"))]
     videos = sorted((vita / "video").glob("*.mp4"))
     if len(videos) < 3:
         print("WARNING: the cinematics (work/vita/video/*.mp4) were not made, so the intro, mid-game and ending videos "
