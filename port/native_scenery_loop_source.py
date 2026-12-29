@@ -2,17 +2,23 @@
 
 Each frame SCREEN_Step_2 walks all Scenery (East Lab: about 1,100): a quarter of them update deactivateInstance from
 the view and visible from Scenery_IsVisible(0); recessing blocks run RecessingScenery_Step, the others Scenery_Step;
-the active ones are appended to the seven global.ScDraw_* draw lists. Interpreted with the bytecode fast paths this
-took about 2.3 ms besides the scripts it calls. hld_scenery_pass does the same walk natively, in the same order (the
-translated `with` iteration itself), with the same writes and the same script calls; Scenery_Step is skipped only
-where it provably does nothing (no safe child, not a sticker, editor off).
+the active ones are appended to the seven global.ScDraw_* draw lists. The bytecode interpreter's fast paths run the
+event in about 3.0 ms. hld_scenery_pass does the same walk natively, over the same snapshot in the same order, with the
+same script calls; Scenery_Step is skipped only where it provably does nothing (no safe child, not a sticker, editor
+off), and a value that is already right is not written again.
 
 The GML becomes `if (!hld_scenery_pass(group, vx1, vx2, vy1, vy2)) { with (Scenery) { ...original... } }`: the native
-pass declines (and the original loop runs) while editing or when a value it reads is not a number. SCREEN_Step_2 must
-be translated (it is added to the translated entries when this is on).
+pass declines (and the original loop runs) while editing or when a value it reads is not a number. That type check
+reads twelve variables of every instance (4.9 ms), so it runs while a room starts, when the number of instances
+changes, and after a read met something else, not every frame.
 
-HLDC_SCENERY_CHECK=1 builds a checking version: the original loop runs, then hld_scenery_check recomputes what the
-native pass would have produced (group flags, visibility, the seven lists) and logs any difference.
+HLDC_SCENERY_PASS=0 turns it off and leaves the event to the interpreter: translated without the pass, it is slower
+than the interpreter's fast paths. Most of the walk was waiting for memory: each instance's flags, variable table address and variables are asked for a few
+instances ahead (East Lab: 2.3 -> 1.6 ms).
+
+HLDC_SCENERY_CHECK=1 builds a checking version: the original loop and the native
+pass take turns, 300 frames each, and hld_scenery_check recomputes what either should have produced (group flags,
+visibility, the seven lists) and logs any difference.
 """
 
 import os
@@ -192,103 +198,151 @@ static RValue hldScResult(bool value) {
     return result;
 }
 
+// Slots of the variables the pass reads, per variable layout: scenery instances share a handful of layouts, so one
+// lookup per instance replaces a hash per read.
+enum { HLD_SF_DEACTIVATE, HLD_SF_X1, HLD_SF_X2, HLD_SF_Y1, HLD_SF_Y2, HLD_SF_HIDDEN, HLD_SF_BG, HLD_SF_FLR, HLD_SF_FG,
+       HLD_SF_LVL, HLD_SF_CHILD, HLD_SF_STICKER, HLD_SF_COUNT };
+typedef struct { const IntRValueShape* shape; int32_t slot[HLD_SF_COUNT]; } HldScLayout;
+static HldScLayout hldScLayouts[64];
+
+static __attribute__((noinline)) void hldScFillLayout(HldScLayout* layout, const IntRValueShape* shape) {
+    const int32_t vars[HLD_SF_COUNT] = {hldSc.deactivate, hldSc.x1, hldSc.x2, hldSc.y1, hldSc.y2, hldSc.editorHidden,
+                                        hldSc.bg, hldSc.flr, hldSc.fg, hldSc.lvl, hldSc.safeChild, hldSc.sticker};
+    layout->shape = shape;
+    for (int k = 0; k < HLD_SF_COUNT; ++k) layout->slot[k] = shape != nullptr ? IntRValueShape_slotOf(shape, vars[k]) : -1;
+}
+
+static inline const HldScLayout* hldScLayout(const Instance* inst) {
+    const IntRValueShape* shape = inst->selfVars.shape;
+    HldScLayout* layout = &hldScLayouts[(((uintptr_t) shape >> 4) ^ ((uintptr_t) shape >> 10)) & 63u];
+    if (__builtin_expect(layout->shape != shape || shape == nullptr, 0)) hldScFillLayout(layout, shape);
+    return layout;
+}
+
+static bool hldScUnreadable;  // a value stopped being a number: check every instance again before the next pass
+static inline GMLReal hldScField(const HldScLayout* layout, const Instance* inst, int field) {
+    GMLReal value = 0;
+    const int32_t slot = layout->slot[field];
+    if (__builtin_expect(slot < 0 || !hldScNumber(inst->selfVars.entries[slot].value, &value), 0)) hldScUnreadable = true;
+    return value;
+}
+
+static bool hldScReadyFrame(VMContext* ctx, RValue* args, int32_t argCount, GMLReal* group, GMLReal view[4],
+                            bool* printing, GMLReal* roomT) {
+    // The per-instance type check reads twelve variables of ~1,100 instances (4.9 ms on a Vita). It runs while a room
+    // starts, when the number of scenery instances changed, and after any read below met something else.
+    static int32_t checkedCount = -1;
+    static bool checkedOk;
+    if (hldSc.context != ctx) { hldScBind(ctx); checkedCount = -1; memset(hldScLayouts, 0, sizeof(hldScLayouts)); }
+    if (!hldSc.ok || argCount != 5 || ctx->runner == nullptr || ctx->globalScopeInstance == nullptr) return false;
+    const GMLReal epsilon = ctx->runner->mathEpsilon;
+    if (!(epsilon >= 0.0 && epsilon < 0.5)) return false;
+    if (!hldScNumber(args[0], group)) return false;
+    for (int i = 0; i < 4; ++i) if (!hldScNumber(args[1 + i], &view[i])) return false;
+    Instance* global = ctx->globalScopeInstance;
+    GMLReal editing, print;
+    if (!hldScGet(global, hldSc.canEdit, &editing) || editing > 0.5) return false;
+    if (!hldScGet(global, hldSc.roomPrinting, &print) || !hldScGet(global, hldSc.roomT, roomT)) return false;
+    *printing = print > 0.5;
+    Instance** list = ctx->runner->instancesByObject[hldSc.scenery];
+    const int32_t count = (int32_t) arrlen(list);
+    if (count != checkedCount || !checkedOk || hldScUnreadable || *roomT <= 20) {
+        checkedCount = count;
+        checkedOk = true;
+        hldScUnreadable = false;
+        for (int32_t i = 0; i < count && checkedOk; ++i)
+            if (list[i]->active && !hldScReadable(list[i])) checkedOk = false;
+    }
+    return checkedOk;
+}
+
+static inline void hldScCallStep(VMContext* ctx, Instance* s, HldcCallee* callee, const char* name) {
+    switchToInstance(ctx, s);
+    RValue r = hldcCall(ctx, callee, name, nullptr, 0);
+    RValue_free(&r);
+}
+
 // hld_scenery_pass(group, vx1, vx2, vy1, vy2): true when it did the whole pass.
-static uint64_t hldScTime[5];  // profiling: args, loop, recessing, scenery_step, appends
-static unsigned hldScCounts[4]; // instances, recessing calls, scenery_step calls, appends
-uint64_t nowNanos(void);
 RValue hldSceneryPass(VMContext* ctx, RValue* args, int32_t argCount) {
     GMLReal group, view[4], roomT;
     bool printing;
-    const uint64_t t0 = nowNanos();
-    if (!hldScArgs(ctx, args, argCount, &group, view, &printing, &roomT)) { ++hldSc.declines; return hldScResult(false); }
-    const uint64_t t1 = nowNanos();
-    hldScTime[0] += t1 - t0;
-    {   // profiling: what touching the instances costs by itself
-        static uint64_t touch[4];
-        static unsigned frames;
-        Instance** list = ctx->runner->instancesByObject[hldSc.scenery];
-        const int32_t n = (int32_t) arrlen(list);
-        volatile uint32_t sink = 0;
-        uint64_t a = nowNanos();
-        for (int32_t i = 0; i < n; ++i) sink += list[i]->instanceId + (uint32_t) list[i]->active;
-        uint64_t b = nowNanos();
-        GMLReal v;
-        for (int32_t i = 0; i < n; ++i) { if (hldScGet(list[i], hldSc.deactivate, &v)) sink += (uint32_t) v; }
-        uint64_t c = nowNanos();
-        for (int32_t i = 0; i < n; ++i) { GMLReal q; hldScGet(list[i], hldSc.x1, &q); hldScGet(list[i], hldSc.y2, &q); hldScGet(list[i], hldSc.lvl, &q); hldScGet(list[i], hldSc.sticker, &q); sink += (uint32_t) q; }
-        uint64_t d = nowNanos();
-        // the same four-variable loop, prefetching: instance structs 8 ahead, then their variable slots 4 ahead
-        for (int32_t i = 0; i < n; ++i) {
-            if (i + 8 < n) __builtin_prefetch(list[i + 8]), __builtin_prefetch((const char*) list[i + 8] + 64);
-            if (i + 4 < n) {
-                Instance* ahead = list[i + 4];
-                const int32_t vars[4] = {hldSc.x1, hldSc.y2, hldSc.lvl, hldSc.sticker};
-                for (int k = 0; k < 4; ++k) { const RValue* slot = hldScSlot(ahead, vars[k]); if (slot) __builtin_prefetch(slot); }
-            }
-            GMLReal q; hldScGet(list[i], hldSc.x1, &q); hldScGet(list[i], hldSc.y2, &q); hldScGet(list[i], hldSc.lvl, &q); hldScGet(list[i], hldSc.sticker, &q); sink += (uint32_t) q;
-        }
-        uint64_t e = nowNanos();
-        touch[0] += b - a; touch[1] += c - b; touch[2] += d - c; touch[3] += e - d;
-        if (++frames % 90 == 0) {
-            logInfo("HLD scenery touch n=%d struct_ms=%.3f one_var_ms=%.3f four_vars_ms=%.3f four_prefetched_ms=%.3f\n", n,
-                    touch[0] / 90e6, touch[1] / 90e6, touch[2] / 90e6, touch[3] / 90e6);
-            memset(touch, 0, sizeof(touch));
-        }
-    }
+    if (!hldScReadyFrame(ctx, args, argCount, &group, view, &printing, &roomT)) { ++hldSc.declines; return hldScResult(false); }
     static HldcCallee recessingStep, sceneryStep;
     int32_t counts[7] = {0};
+#ifdef HLD_SCENERY_CHECK
+    if (ctx->runner->frameCount / 300 % 2 == 0) return hldScResult(false);  // the original loop runs, and is checked too
+#endif
+    const GMLReal epsilon = ctx->runner->mathEpsilon;
+    const bool starting = hldScCmp(ctx, roomT, 16) <= 0;
+    // id % 4 == group, for the whole group numbers t % 4 gives (instance ids are positive).
+    const int32_t wanted = (int32_t) group;
+    if ((GMLReal) wanted != group || wanted < 0 || wanted > 3) { ++hldSc.declines; return hldScResult(false); }
+    // The translated `with`: same snapshot, same order, instances switched off meanwhile passed over (hldcWithNext).
     if (hldcWithBegin(ctx, RValue_makeInt32(hldSc.scenery))) {
-        do {
-            Instance* s = (Instance*) ctx->currentCallFrame->self;
-            ++hldScCounts[0];
-            if (hldScInGroup(ctx, s, group)) {
-                const int32_t off = hldScDeactivated(ctx, s, view);
-                hldScSetInt(s, hldSc.deactivate, off);
-                VMBuiltins_setVariable(ctx, s, BUILTIN_VAR_VISIBLE, "visible", RValue_makeBool(hldScVisible(s, off, printing)), -1);
+        EnvFrame* frame = ctx->envStack;
+        Instance* const* const list = frame->instanceList;
+        const int32_t n = frame->instanceCount;
+        for (int32_t i = 0; i < n; ++i) {
+            Instance* s = list[i];
+            // Three memory lines per instance, asked for in time: its flags, its variables' address, the variables.
+            if (i + 8 < n) { __builtin_prefetch(list[i + 8]); __builtin_prefetch(&list[i + 8]->selfVars); }
+            if (i + 4 < n) {
+                const Instance* soon = list[i + 4];
+                const HldScLayout* ready = &hldScLayouts[(((uintptr_t) soon->selfVars.shape >> 4) ^ ((uintptr_t) soon->selfVars.shape >> 10)) & 63u];
+                if (ready->shape == soon->selfVars.shape && ready->shape != nullptr && ready->slot[HLD_SF_DEACTIVATE] >= 0) {
+                    __builtin_prefetch(&soon->selfVars.entries[ready->slot[HLD_SF_DEACTIVATE]]);
+                    if (((int32_t) soon->instanceId & 3) == wanted && ready->slot[HLD_SF_X2] >= 0)
+                        __builtin_prefetch(&soon->selfVars.entries[ready->slot[HLD_SF_X2]]);
+                }
             }
-            GMLReal off = 0;
+            if (i > 0 && !s->active) continue;
+            const HldScLayout* layout = hldScLayout(s);
+            GMLReal off;
+            if (((int32_t) s->instanceId & 3) == wanted) {
+                const bool shown = hldScField(layout, s, HLD_SF_X2) - view[0] > epsilon &&
+                                   hldScField(layout, s, HLD_SF_X1) - view[1] < -epsilon &&
+                                   hldScField(layout, s, HLD_SF_Y2) - view[2] > epsilon &&
+                                   hldScField(layout, s, HLD_SF_Y1) - view[3] < -epsilon;
+                off = shown ? 0 : 1;
+                RValue* slot = layout->slot[HLD_SF_DEACTIVATE] >= 0 ? &s->selfVars.entries[layout->slot[HLD_SF_DEACTIVATE]].value : nullptr;
+                if (slot == nullptr || slot->type != RVALUE_INT32 || slot->int32 != (shown ? 0 : 1)) {
+                    hldScSetInt(s, hldSc.deactivate, shown ? 0 : 1);
+                    layout = hldScLayout(s);
+                }
+                // Scenery_IsVisible(0)
+                s->visible = printing || (shown && !(hldScField(layout, s, HLD_SF_HIDDEN) > 0.5) &&
+                                          !(hldScField(layout, s, HLD_SF_BG) > 0.5 || hldScField(layout, s, HLD_SF_FLR) > 0.5 ||
+                                            hldScField(layout, s, HLD_SF_FG) > 0.5));
+            } else {
+                off = hldScField(layout, s, HLD_SF_DEACTIVATE);
+            }
             if (s->objectIndex == hldSc.recessing) {
-                const uint64_t a = nowNanos();
-                RValue r = hldcCall(ctx, &recessingStep, "RecessingScenery_Step", nullptr, 0);
-                RValue_free(&r);
-                hldScTime[2] += nowNanos() - a; ++hldScCounts[1];
-            } else if (!hldScGet(s, hldSc.deactivate, &off) || off <= 0.5 || hldScCmp(ctx, roomT, 16) <= 0) {
-                GMLReal child = 0, sticker = 0;
+                hldScCallStep(ctx, s, &recessingStep, "RecessingScenery_Step");
+                layout = hldScLayout(s);
+                off = hldScField(layout, s, HLD_SF_DEACTIVATE);
+            } else if (off <= 0.5 || starting) {
                 // Scenery_Step does nothing without a safe child, for a non-sticker, with the editor off.
-                if (!hldScGet(s, hldSc.safeChild, &child) || hldScCmp(ctx, child, -4) != 0 ||
-                    !hldScGet(s, hldSc.sticker, &sticker) || sticker > 0.5) {
-                    const uint64_t a = nowNanos();
-                    RValue r = hldcCall(ctx, &sceneryStep, "Scenery_Step", nullptr, 0);
-                    RValue_free(&r);
-                    hldScTime[3] += nowNanos() - a; ++hldScCounts[2];
+                if (hldScCmp(ctx, hldScField(layout, s, HLD_SF_CHILD), -4) != 0 || hldScField(layout, s, HLD_SF_STICKER) > 0.5) {
+                    hldScCallStep(ctx, s, &sceneryStep, "Scenery_Step");
+                    layout = hldScLayout(s);
+                    off = hldScField(layout, s, HLD_SF_DEACTIVATE);
                 }
             }
             // if (deactivateInstance == 0) append id to its list (read after the step scripts ran)
-            if (hldScGet(s, hldSc.deactivate, &off) && hldScCmp(ctx, off, 0) == 0) {
-                const int list = hldScList(ctx, s);
-                if (list >= 0) {
-                    const uint64_t a = nowNanos();
-                    hldcWrite(ctx, INSTANCE_GLOBAL, hldSc.lists[list], counts[list]++, false,
+            if (GMLReal_fabs(off) <= epsilon) {
+                const int target = hldScList(ctx, s);
+                if (target >= 0)
+                    hldcWrite(ctx, INSTANCE_GLOBAL, hldSc.lists[target], counts[target]++, false,
                               VMBuiltins_getVariable(ctx, s, BUILTIN_VAR_ID, "id", -1));
-                    hldScTime[4] += nowNanos() - a; ++hldScCounts[3];
-                }
             }
-        } while (hldcWithNext(ctx));
+        }
     }
-    hldScTime[1] += nowNanos() - t1;
-    if (++hldSc.passes % 90 == 0) {
-        logInfo("HLD scenery pass profile per frame: args_ms=%.3f loop_ms=%.3f recessing_ms=%.3f (%u) scenery_step_ms=%.3f (%u) "
-                "appends_ms=%.3f (%u) instances=%u\n", hldScTime[0] / 90e6, hldScTime[1] / 90e6, hldScTime[2] / 90e6,
-                hldScCounts[1] / 90, hldScTime[3] / 90e6, hldScCounts[2] / 90, hldScTime[4] / 90e6, hldScCounts[3] / 90,
-                hldScCounts[0] / 90);
-        memset(hldScTime, 0, sizeof(hldScTime));
-        memset(hldScCounts, 0, sizeof(hldScCounts));
-    }
-    if (hldSc.passes % 900 == 0) logInfo("HLD: native scenery pass %u passes, %u declined\n", hldSc.passes, hldSc.declines);
+    hldcWithEnd(ctx);
+    if (++hldSc.passes % 900 == 0) logInfo("HLD: native scenery pass %u passes, %u declined\n", hldSc.passes, hldSc.declines);
     return hldScResult(true);
 }
 
-// Checking build: after the original loop, recompute what the native pass would have produced and compare.
+// Checking build: after the pass or the original loop, recompute the result independently and compare.
 RValue hldSceneryCheck(VMContext* ctx, RValue* args, int32_t argCount) {
     static unsigned checks, differences;
     GMLReal group, view[4], roomT;
@@ -322,7 +376,7 @@ RValue hldSceneryCheck(VMContext* ctx, RValue* args, int32_t argCount) {
                 }
             }
         } while (hldcWithNext(ctx));
-    }
+    } else hldcWithEnd(ctx);
     for (int k = 0; k < 7; ++k) {  // and each list exactly that long
         RValue value = hldcRead(ctx, INSTANCE_GLOBAL, hldSc.lists[k], INT32_MIN, false);
         const int32_t length = value.type == RVALUE_ARRAY && value.array != nullptr ? GMLArray_length1D(value.array) : 0;
@@ -345,7 +399,7 @@ static RValue builtin_hld_scenery_check(VMContext* ctx, RValue* args, int32_t ar
 
 
 def enabled():
-    return os.environ.get("HLDC_SCENERY_PASS", "0") == "1"
+    return os.environ.get("HLDC_SCENERY_PASS", "1") == "1"
 
 
 def checking():
@@ -355,7 +409,7 @@ def checking():
 def with_scenery_loop_vm(code):
     """Appended to the VM source after the translated runtime (it uses hldcWithBegin, hldcCall, hldcWrite)."""
     assert "bool hldcWithBegin(VMContext* ctx, RValue targetValue) {" in code, "needs the translated runtime"
-    return code + "\n" + NATIVE
+    return code + "\n" + ("#define HLD_SCENERY_CHECK\n" if checking() else "") + NATIVE
 
 
 def with_scenery_loop_builtins(code):
@@ -376,9 +430,8 @@ def gml_source_rewrite(name, text):
     assert match, "SCREEN_Step_2: Scenery loop not found"
     loop = match.group(0)
     args = "_sceneryGroup, _vx1, _vx2, _vy1, _vy2"
+    body = "".join("    " + line + "\n" if line else "\n" for line in loop.rstrip("\n").split("\n"))
+    replacement = f"if (!hld_scenery_pass({args}))\n{{\n{body}}}\n"
     if checking():
-        replacement = loop + f"hld_scenery_check({args});\n"
-    else:
-        body = "".join("    " + line + "\n" if line else "\n" for line in loop.rstrip("\n").split("\n"))
-        replacement = f"if (!hld_scenery_pass({args}))\n{{\n{body}}}\n"
+        replacement += f"hld_scenery_check({args});\n"
     return text[:match.start()] + replacement + text[match.end():]
