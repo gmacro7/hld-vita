@@ -6,10 +6,13 @@ most pages are 0.4-0.8 MB, and the strip decoder (engine_speedups_source) unpack
 
 The list of pages each room draws (page-learn.txt) decides which pages stay in memory at a room change. It never
 worked, because entries were written with a literal backslash-n and read back line by line; old files still count.
-(Reading a room's pages ahead during its start code was tried: the card is busy then, so the start took as much longer
-as the first draw got shorter, and a music stream ran dry.)
+The same list is read ahead: while the room's start code runs, a thread reads those pages' packed bytes in 64 KB pieces
+and stops whenever the game waits for a read of its own. (Whole pages at a time made the start code's reads queue behind
+them: the start got as much longer as the first draw got shorter, and a music stream ran dry.)
 
-The marker ux0:data/hld-vm/no-packed-pages keeps textures.bin in use. A page missing from texturez.bin, or any failure, takes the previous path."""
+The marker ux0:data/hld-vm/no-packed-pages keeps textures.bin in use, no-page-ahead turns the reading ahead off. A page missing from texturez.bin, or any failure, takes the previous path."""
+
+import os
 
 from runtime_verification_source import replace_once
 
@@ -18,10 +21,17 @@ STRIP_LOAD = "bool hldStripLoad(GLRenderer* gl, uint32_t pageId) {\n"
 PACKED = r"""
 // ===[ Packed texture pages (texturez.bin) ]===
 extern int hldExternalPage; extern uint32_t hldExternalBytes;
-enum { HLD_PACKED_PAGES = 1024 };
+enum { HLD_PACKED_PAGES = 1024, HLD_AHEAD_BUDGET = 16 << 20, HLD_AHEAD_PIECE = 64 << 10 };
+enum { HLD_AHEAD_IDLE, HLD_AHEAD_QUEUED, HLD_AHEAD_RUNNING, HLD_AHEAD_DONE };
 static struct { uint32_t offset, bytes; } hldPackedTable[HLD_PACKED_PAGES];
 static uint32_t hldPackedCount;
 static SceUID hldPackedFile = -1;
+
+static struct { int state; uint8_t* data; } hldAhead[HLD_PACKED_PAGES];
+static uint32_t hldAheadQueue[HLD_PACKED_PAGES], hldAheadHead, hldAheadTail;
+static SceUID hldAheadSema = -1;
+static int hldAheadWanted = -1;  // the page the renderer is waiting for: read on without giving way
+static unsigned hldAheadUsed, hldAheadWaited;
 
 static bool hldPackedInit(void) {
     static int state;  // 0 untried, 1 ready, -1 off
@@ -54,17 +64,109 @@ static bool hldPackedRead(uint32_t page, uint8_t* to, uint32_t from, uint32_t by
     return true;
 }
 
+// Reads queued pages in small pieces, giving way to every read the game waits for.
+static int hldAheadWorker(SceSize argSize, void* argp) {
+    (void) argSize; (void) argp;
+    extern volatile int hldForegroundIO;
+    for (;;) {
+        sceKernelWaitSema(hldAheadSema, 1, NULL);
+        const uint32_t index = hldAheadHead;
+        if (index == __atomic_load_n(&hldAheadTail, __ATOMIC_ACQUIRE)) continue;
+        const uint32_t page = hldAheadQueue[index % HLD_PACKED_PAGES];
+        __atomic_store_n(&hldAheadHead, index + 1, __ATOMIC_RELEASE);
+        int expected = HLD_AHEAD_QUEUED;
+        if (!__atomic_compare_exchange_n(&hldAhead[page].state, &expected, HLD_AHEAD_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        const uint32_t bytes = hldPackedTable[page].bytes;
+        uint8_t* data = (uint8_t*) malloc(bytes);
+        for (uint32_t at = 0; data != NULL && at < bytes; at += HLD_AHEAD_PIECE) {
+            while (__atomic_load_n(&hldForegroundIO, __ATOMIC_ACQUIRE) > 0 &&
+                   __atomic_load_n(&hldAheadWanted, __ATOMIC_ACQUIRE) != (int) page) sceKernelDelayThread(500);
+            if (!hldPackedRead(page, data + at, at, bytes - at < HLD_AHEAD_PIECE ? bytes - at : HLD_AHEAD_PIECE)) { free(data); data = NULL; }
+        }
+        hldAhead[page].data = data;
+        __atomic_store_n(&hldAhead[page].state, data != NULL ? HLD_AHEAD_DONE : HLD_AHEAD_IDLE, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+// The page's record if it was read ahead (the caller frees it), waiting for a read that is under way.
+static uint8_t* hldAheadTake(uint32_t page) {
+    int expected = HLD_AHEAD_QUEUED;
+    if (__atomic_compare_exchange_n(&hldAhead[page].state, &expected, HLD_AHEAD_IDLE, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return NULL;
+    if (expected == HLD_AHEAD_IDLE) return NULL;
+    if (expected == HLD_AHEAD_RUNNING) {
+        ++hldAheadWaited;
+        __atomic_store_n(&hldAheadWanted, (int) page, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&hldAhead[page].state, __ATOMIC_ACQUIRE) == HLD_AHEAD_RUNNING) sceKernelDelayThread(200);
+        __atomic_store_n(&hldAheadWanted, -1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&hldAhead[page].state, __ATOMIC_ACQUIRE) != HLD_AHEAD_DONE) return NULL;
+    }
+    uint8_t* data = hldAhead[page].data;
+    hldAhead[page].data = NULL;
+    __atomic_store_n(&hldAhead[page].state, HLD_AHEAD_IDLE, __ATOMIC_RELEASE);
+    ++hldAheadUsed;
+    return data;
+}
+
+// At a room change, before the room's start code: what the last room did not use is released, then the pages the new
+// room drew before are queued.
+static void hldAheadRoom(GLRenderer* gl, int32_t room) {
+    static int off = -1;
+    if (off < 0) {
+        FILE* marker = fopen("ux0:data/hld-vm/no-page-ahead", "rb");
+        off = marker != NULL;
+        if (marker != NULL) fclose(marker);
+    }
+    if (off || !hldPackedInit()) return;
+    if (hldAheadSema < 0) {
+        hldAheadSema = sceKernelCreateSema("HldPageAhead", 0, 0, HLD_PACKED_PAGES, NULL);
+        const SceUID thread = sceKernelCreateThread("HldPageAhead", hldAheadWorker, 170, 0x4000, 0,
+                                                    SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2, NULL);
+        if (hldAheadSema < 0 || thread < 0 || sceKernelStartThread(thread, 0, NULL) < 0) { off = 1; return; }
+    }
+    unsigned unused = 0, queued = 0;
+    for (uint32_t page = 0; page < hldPackedCount; ++page) {
+        const unsigned used = hldAheadUsed;
+        if (__atomic_load_n(&hldAhead[page].state, __ATOMIC_ACQUIRE) == HLD_AHEAD_IDLE) continue;
+        free(hldAheadTake(page));
+        hldAheadUsed = used;
+        ++unused;
+    }
+    if (hldAheadUsed || unused) logInfo("GL: pages read ahead used=%u waited=%u unused=%u\n", hldAheadUsed, hldAheadWaited, unused);
+    hldAheadUsed = hldAheadWaited = 0;
+    if (room < 0 || hldPageKnown == NULL || (uint32_t) room >= hldPageRooms) return;
+    uint32_t total = 0;
+    for (uint32_t page = 0; page < hldPackedCount && page < hldPageCount && page < gl->textureCount; ++page) {
+        const uint32_t bytes = hldPackedTable[page].bytes;
+        if (!hldPageKnown[(size_t) room * hldPageCount + page] || gl->textureLoaded[page] || bytes == 0 || total + bytes > HLD_AHEAD_BUDGET) continue;
+        total += bytes;
+        __atomic_store_n(&hldAhead[page].state, HLD_AHEAD_QUEUED, __ATOMIC_RELEASE);
+        hldAheadQueue[hldAheadTail % HLD_PACKED_PAGES] = page;
+        __atomic_store_n(&hldAheadTail, hldAheadTail + 1, __ATOMIC_RELEASE);
+        sceKernelSignalSema(hldAheadSema, 1);
+        ++queued;
+    }
+    if (queued) logInfo("GL: reading %u pages ahead (%.1f MB)\n", queued, total / 1048576.0);
+}
+
+#ifdef HLD_CHECK_PACKED
+static void hldPackedCheck(uint32_t page, const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t size);
+#endif
 bool hldPackedLoad(GLRenderer* gl, uint32_t pageId) {
     if (gl->textureFormat != GL_RGBA || !hldPackedInit() || pageId >= hldPackedCount || !hldStripInit()) return false;
     const uint32_t bytes = hldPackedTable[pageId].bytes;
     if (bytes < 16) return false;
     const uint64_t start = nowNanos();
-    uint8_t* record = (uint8_t*) malloc(bytes);
-    uint32_t have = bytes < (256u << 10) ? bytes : 256u << 10;
-    if (record == NULL || !hldPackedRead(pageId, record, 0, have)) { free(record); return false; }
+    uint8_t* record = hldAheadTake(pageId);
+    const bool ahead = record != NULL;
+    uint32_t have = ahead || bytes < (256u << 10) ? bytes : 256u << 10;
+    if (!ahead) {
+        record = (uint8_t*) malloc(bytes);
+        if (record == NULL || !hldPackedRead(pageId, record, 0, have)) { free(record); return false; }
+    }
     uint32_t head[4];
     memcpy(head, record, sizeof head);
-    const bool blocks = memcmp(head, "HLB1", 4) == 0;
+    const bool blocks = memcmp(head, "HLB2", 4) == 0;
     const uint32_t width = head[1], rowTotal = head[2], strips = head[3], table = 16 + 12 * strips;
     bool ok = (blocks || memcmp(head, "HLZ3", 4) == 0) && strips > 0 && strips <= HLZ_MAX_STRIPS && width > 0 && width <= 4096 &&
               (width & 7) == 0 && rowTotal > 0 && rowTotal <= 4096 && table <= have;
@@ -91,8 +193,11 @@ bool hldPackedLoad(GLRenderer* gl, uint32_t pageId) {
     uint8_t* pixels = NULL;
     if (ok) {
         glBindTexture(GL_TEXTURE_2D, gl->glTextures[pageId]);
-        if (blocks) pixels = (uint8_t*) malloc(size);
-        else {
+        if (blocks) {
+            // As the pre-swizzled path of vita_textures.c: a small texture whose storage is then replaced.
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            pixels = (uint8_t*) vglForceAlloc(size);
+        } else {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei) width, (GLsizei) height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
             pixels = (uint8_t*) vglGetTexDataPointer(GL_TEXTURE_2D);
         }
@@ -128,10 +233,12 @@ bool hldPackedLoad(GLRenderer* gl, uint32_t pageId) {
     sceKernelWaitSema(hldStripFinished, 1, NULL);
     free(record);
     ok = read && !hldStripJob.failed;
-    if (blocks) {
-        if (ok) glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, (GLsizei) width, (GLsizei) height, 0, (GLsizei) size, pixels);
-        free(pixels);
-    }
+    if (blocks && ok) {
+        SceGxmTexture* texture = vglGetGxmTexture(GL_TEXTURE_2D);
+        vglFree(vglGetTexDataPointer(GL_TEXTURE_2D));
+        sceGxmTextureInitSwizzledArbitrary(texture, pixels, SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR, width, height, 0);
+        vglOverloadTexDataPointer(GL_TEXTURE_2D, pixels);
+    } else if (blocks) vglFree(pixels);
     if (!ok) { logWarn("GL: packed page %u failed, using textures.bin\n", pageId); return false; }
     gl->textureWidths[pageId] = (int32_t) width;
     gl->textureHeights[pageId] = (int32_t) height;
@@ -141,10 +248,43 @@ bool hldPackedLoad(GLRenderer* gl, uint32_t pageId) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, pot ? GL_REPEAT : GL_CLAMP_TO_EDGE);
     hldExternalPage = (int) pageId;
     hldExternalBytes = size;
-    logInfo("GL: packed page %u (%ux%u%s) ms=%.1f read_ms=%.1f frame=%d\n", pageId, width, height, blocks ? "" : " lossless",
-            (nowNanos() - start) * 1e-6, (readDone - start) * 1e-6, gl->base.runner != NULL ? gl->base.runner->frameCount : -1);
+#ifdef HLD_CHECK_PACKED
+    if (blocks) hldPackedCheck(pageId, pixels, width, height, size);
+#endif
+    logInfo("GL: packed page %u (%ux%u%s) ms=%.1f read_ms=%.1f ahead=%d frame=%d\n", pageId, width, height, blocks ? "" : " lossless",
+            (nowNanos() - start) * 1e-6, (readDone - start) * 1e-6, (int) ahead, gl->base.runner != NULL ? gl->base.runner->frameCount : -1);
     return true;
 }
+
+#ifdef HLD_CHECK_PACKED
+// The same page uploaded in row order by vitaGL, which arranges it with the GPU, must give the same bytes.
+static void hldPackedCheck(uint32_t page, const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t size) {
+    static unsigned checked, different;
+    GLint previous = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+    FILE* bundle = fopen("ux0:data/hld-vm/textures.bin", "rb");
+    uint32_t bytes = 0, skip = 0;
+    bool ok = bundle != NULL && fread(&skip, 4, 1, bundle) == 1;
+    for (uint32_t i = 0; ok && i <= page; ++i) {
+        ok = fread(&bytes, 4, 1, bundle) == 1;
+        if (ok && i < page) ok = fseek(bundle, (long) bytes, SEEK_CUR) == 0;
+    }
+    uint8_t* rows = (uint8_t*) malloc(size);
+    ok = ok && rows != NULL && bytes == size + 52 && fseek(bundle, 52, SEEK_CUR) == 0 && fread(rows, 1, size, bundle) == size;
+    if (bundle != NULL) fclose(bundle);
+    GLuint name;
+    glGenTextures(1, &name);
+    glBindTexture(GL_TEXTURE_2D, name);
+    if (ok) glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, (GLsizei) width, (GLsizei) height, 0, (GLsizei) size, rows);
+    sceGxmTransferFinish();
+    const bool same = ok && memcmp(vglGetTexDataPointer(GL_TEXTURE_2D), pixels, size) == 0;
+    ++checked; different += !same;
+    logInfo("HLD packed check page=%u %ux%u read=%d same=%d checked=%u different=%u\n", page, width, height, (int) ok, (int) same, checked, different);
+    glBindTexture(GL_TEXTURE_2D, (GLuint) previous);
+    glDeleteTextures(1, &name);
+    free(rows);
+}
+#endif
 
 // The texture memory a page will take, or 0 when it is not packed.
 static size_t hldPackedMemory(uint32_t page) {
@@ -163,7 +303,8 @@ static size_t hldPackedMemory(uint32_t page) {
 
 def with_packed_pages(code):
     at = code.index(STRIP_LOAD)  # the first definition is the Vita one
-    code = code[:at] + PACKED.lstrip("\n") + code[at:]
+    check = "#define HLD_CHECK_PACKED\n" if os.environ.get("HLDC_CHECK_PACKED") == "1" else ""
+    code = code[:at] + check + PACKED.lstrip("\n") + code[at:]
     # Strips are usable with texturez.bin alone.
     code = replace_once(code, '    FILE* probe = fopen("ux0:data/hld-vm/pagez/p000.hlz", "rb");\n',
                         '    FILE* probe = fopen("ux0:data/hld-vm/pagez/p000.hlz", "rb");\n'
@@ -194,6 +335,10 @@ def with_packed_pages(code):
         free(text);
     }
 """ + code[end:]
+    # Reading ahead starts where the room's pages are looked at (its texture flush).
+    code = replace_once(code, "    if (getenv(\"HLD_NO_PAGE_PREFETCH\") == NULL) hldPagePrefetchRoom(gl);\n",
+                        "    if (getenv(\"HLD_NO_PAGE_PREFETCH\") == NULL) hldPagePrefetchRoom(gl);\n"
+                        "#if PLATFORM_VITA\n    hldAheadRoom(gl, gl->base.runner != NULL ? gl->base.runner->currentRoomIndex : -1);\n#endif\n")
     # A page not loaded yet this session counts with its real size, not 16 MB, when making room.
     code = replace_once(code, "            else need += hldPageBytesSeen[i] ? hldPageBytesSeen[i] : (size_t) 16 << 20;\n",
                         "            else { size_t packed = hldPageBytesSeen[i] ? hldPageBytesSeen[i] : hldPackedMemory(i); need += packed ? packed : (size_t) 16 << 20; }\n")
