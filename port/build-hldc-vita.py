@@ -1257,6 +1257,10 @@ def compile_source(name, edit):
         from frog_rest_source import enabled as frog_rest_enabled, with_frog_rest
         if frog_rest_enabled():
             code = with_frog_rest(code)
+    if name == "runner.c":
+        from fetch_ahead_source import enabled as fetch_ahead_enabled, with_fetch_ahead
+        if fetch_ahead_enabled():
+            code = with_fetch_ahead(code)
     if os.environ.get("HLDC_REST_TEST") == "1" and name == "runner.c":
         from rest_test_source import with_rest_test
         code = with_rest_test(code)
