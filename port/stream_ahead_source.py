@@ -4,9 +4,14 @@ The audio worker runs each frame's audio update while the main thread draws; the
 for it (hldAudioFence). In East Lab the update decodes about nine Vorbis streams (five music layers, ambience beds):
 5-7 ms on core 2, and the main thread waited 0.1-1.4 ms a frame for it, varying from run to run.
 
-Now, after the update has finished and before it reports done, the worker decodes each playing stream's next buffer
-into a side buffer, checking between streams whether the main thread wants the audio system; the fence asks it to
-stop and waits for the buffer in progress at most (about 0.6 ms). The next update's refill takes that buffer instead
+Now, after the update has finished and reported done, the worker decodes each playing stream's next buffer into a side
+buffer while the game carries on, until the next update is queued. So the game waits for the update itself but not
+for decoding: rooms with many streams (Docks Lab) decode 12-15 ms per frame, longer than the draw the worker used to
+have to itself, and the main thread waited about 6 ms a frame for it.
+
+Decoding ahead uses only the stream's own decoder and side buffer, no OpenAL. The game calls that open, close or
+move a decoder (play, stop, track position, lengths, destroy) take hldDecodeLock, which the worker holds for one
+piece of HLD_AHEAD_PIECE samples at a time. The next update's refill takes the side buffer instead
 of decoding: it is exactly what the refill would have decoded (the same decoder, the same next chunk, the same loop
 handling, in one shared function), so the sound is unchanged. A buffer is discarded wherever the decoder is closed or
 repositioned before it is used: the voice released, a track position set, a silent layer going dormant (it seeks when
@@ -23,6 +28,7 @@ FORWARD = r'''
 // stream_ahead_source.py
 static int hldStreamChunk(SoundInstance* inst, const int16_t** pcm);
 static void hldAheadDrop(SoundInstance* inst);
+static void hldDecodeGuard(AudioSystemVtable* vtable);
 '''
 
 HELPER = r'''
@@ -134,24 +140,85 @@ static void hldAheadDrop(SoundInstance* inst) {
     a->filled = a->samples = 0;
 }
 
-// Audio worker, after the update: decode each playing stream's next chunk in pieces of HLD_AHEAD_PIECE samples,
-// stopping between pieces as soon as the main thread asks for the audio system.
+// The decoders, between the worker decoding ahead and the game calls that open, close or move one. Recursive.
+static SceKernelLwMutexWork hldDecodeLock __attribute__((aligned(8)));
+static volatile bool* hldAheadStop;
+static AudioSystemVtable hldUnguarded;
+static void hldDecodeEnter(void) { sceKernelLockLwMutex(&hldDecodeLock, 1, NULL); }
+static void hldDecodeLeave(void) { sceKernelUnlockLwMutex(&hldDecodeLock, 1); }
+
+static int32_t hldGuardPlay(AudioSystem* audio, int32_t sound, int32_t priority, bool loop) {
+    hldDecodeEnter(); const int32_t r = hldUnguarded.playSound(audio, sound, priority, loop); hldDecodeLeave(); return r;
+}
+static int32_t hldGuardPlayEncoded(AudioSystem* audio, const uint8_t* data, size_t bytes, bool loop) {
+    hldDecodeEnter(); const int32_t r = hldUnguarded.playEncoded(audio, data, bytes, loop); hldDecodeLeave(); return r;
+}
+static void hldGuardStop(AudioSystem* audio, int32_t sound) {
+    hldDecodeEnter(); hldUnguarded.stopSound(audio, sound); hldDecodeLeave();
+}
+static void hldGuardStopAll(AudioSystem* audio) { hldDecodeEnter(); hldUnguarded.stopAll(audio); hldDecodeLeave(); }
+static float hldGuardGetPosition(AudioSystem* audio, int32_t sound) {
+    hldDecodeEnter(); const float r = hldUnguarded.getTrackPosition(audio, sound); hldDecodeLeave(); return r;
+}
+static void hldGuardSetPosition(AudioSystem* audio, int32_t sound, float seconds) {
+    hldDecodeEnter(); hldUnguarded.setTrackPosition(audio, sound, seconds); hldDecodeLeave();
+}
+static float hldGuardGetLength(AudioSystem* audio, int32_t sound) {
+    hldDecodeEnter(); const float r = hldUnguarded.getSoundLength(audio, sound); hldDecodeLeave(); return r;
+}
+static bool hldGuardDestroyStream(AudioSystem* audio, int32_t stream) {
+    hldDecodeEnter(); const bool r = hldUnguarded.destroyStream(audio, stream); hldDecodeLeave(); return r;
+}
+static void hldGuardDestroy(AudioSystem* audio) {
+    if (hldAheadStop != NULL) __atomic_store_n(hldAheadStop, true, __ATOMIC_RELEASE);
+    hldDecodeEnter(); hldAheadSystem = nullptr; hldUnguarded.destroy(audio); hldDecodeLeave();
+}
+static void hldDecodeGuard(AudioSystemVtable* vtable) {
+    static bool created;
+    if (!created) created = sceKernelCreateLwMutex(&hldDecodeLock, "HldDecodeLock", 2 /* recursive */, 0, NULL) >= 0;
+    hldUnguarded = *vtable;
+    vtable->playSound = hldGuardPlay;
+    vtable->playEncoded = hldGuardPlayEncoded;
+    vtable->stopSound = hldGuardStop;
+    vtable->stopAll = hldGuardStopAll;
+    vtable->getTrackPosition = hldGuardGetPosition;
+    vtable->setTrackPosition = hldGuardSetPosition;
+    vtable->getSoundLength = hldGuardGetLength;
+    vtable->destroyStream = hldGuardDestroyStream;
+    vtable->destroy = hldGuardDestroy;
+}
+
+// One piece of this slot's next chunk; false when it needs none. Called with hldDecodeLock held: between pieces the
+// game may have stopped the sound, moved it or started another one in the slot, so everything is read again.
 #define HLD_AHEAD_PIECE 512
+static bool hldAheadPiece(AlAudioSystem* ma, int slot) {
+    SoundInstance* inst = &ma->instances[slot];
+    if (!inst->active || !inst->streaming || inst->vorbis == nullptr || inst->wavFile != nullptr || inst->streamEnded ||
+        inst->decodeScratch == nullptr || inst->streamChannels <= 0) return false;
+    if (hldStreamBase != NULL && hldStreamJobs[slot] != NULL && !hldStreamJobs[slot]->installed) return false;  // loading
+    const HldLayer* layer = hldLayerOf(inst);
+    if (layer != nullptr && __atomic_load_n(&layer->state, __ATOMIC_ACQUIRE) != HLD_LAYER_ACTIVE) return false;
+    HldAhead* a = hldAheadSlot(inst);
+    if (a == nullptr || a->done) return false;
+    hldChunkPiece(inst, a, HLD_AHEAD_PIECE);
+    return true;
+}
+
+// Audio worker, after it reported the update done: decode each playing stream's next chunk alongside the game, until
+// the next update is queued.
 void hldStreamDecodeAhead(AudioSystem* audio, volatile bool* stop) {
     AlAudioSystem* ma = (AlAudioSystem*) audio;
-    hldAheadSystem = ma;
+    hldAheadStop = stop;
     for (int slot = 0; slot < MAX_SOUND_INSTANCES; ++slot) {
-        SoundInstance* inst = &ma->instances[slot];
-        if (!inst->active || !inst->streaming || inst->vorbis == nullptr || inst->wavFile != nullptr || inst->streamEnded ||
-            inst->decodeScratch == nullptr || inst->streamChannels <= 0) continue;
-        if (hldStreamBase != NULL && hldStreamJobs[slot] != NULL && !hldStreamJobs[slot]->installed) continue;  // loading
-        const HldLayer* layer = hldLayerOf(inst);
-        if (layer != nullptr && __atomic_load_n(&layer->state, __ATOMIC_ACQUIRE) != HLD_LAYER_ACTIVE) continue;
-        HldAhead* a = hldAheadSlot(inst);
-        if (a == nullptr) continue;
-        while (!a->done) {
-            if (__atomic_load_n(stop, __ATOMIC_ACQUIRE)) { ++hldAheadStopped; goto report; }
-            hldChunkPiece(inst, a, HLD_AHEAD_PIECE);
+        for (bool more = true; more;) {
+            hldDecodeEnter();
+            const bool stopped = __atomic_load_n(stop, __ATOMIC_ACQUIRE);
+            if (!stopped) {
+                hldAheadSystem = ma;
+                more = hldAheadPiece(ma, slot);
+            }
+            hldDecodeLeave();
+            if (stopped) { ++hldAheadStopped; goto report; }
         }
     }
 report:
@@ -215,6 +282,8 @@ def with_stream_ahead(code):
                         "    hldLayerReset(inst);\n    hldAheadDrop(inst);\n    ensureVorbisLength(inst);")
     code = replace_once(code, "        layer->state = HLD_LAYER_DORMANT;\n        if (hldDormantSleeps++ < 8)",
                         "        hldAheadDrop(inst);\n        layer->state = HLD_LAYER_DORMANT;\n        if (hldDormantSleeps++ < 8)")
+    code = replace_once(code, "    ma->base.vtable = &AlAudioSystemVtable;",
+                        "    hldDecodeGuard(&AlAudioSystemVtable);\n    ma->base.vtable = &AlAudioSystemVtable;")
     return code + HELPER
 
 
@@ -228,13 +297,18 @@ def with_stream_ahead_worker(code):
         }
         sceKernelSignalSema(audioUpdateDone, 1);''', '''            audio->vtable->update(audio, audioJob.dt);
             audioJobNanos = nowNanos() - start;
-            if (hldStreamDecodeAhead != NULL) hldStreamDecodeAhead(audio, &audioAheadStop);  // stream_ahead_source
         }
-        sceKernelSignalSema(audioUpdateDone, 1);''')
+        const bool decodeAhead = audioJobSucceeded && hldStreamDecodeAhead != NULL;
+        sceKernelSignalSema(audioUpdateDone, 1);
+        if (decodeAhead) hldStreamDecodeAhead(audio, &audioAheadStop);  // alongside the game (stream_ahead_source)''')
+    code = replace_once(code, "        audioJobSucceeded = alcGetCurrentContext() == audioJob.context;",
+                        "        __atomic_store_n(&audioAheadStop, false, __ATOMIC_RELEASE);\n"
+                        "        audioJobSucceeded = alcGetCurrentContext() == audioJob.context;")
+    # Queueing the next update, or closing the worker, ends the decoding ahead.
     code = replace_once(code, "    audioUpdatePending = sceKernelSignalSema(audioUpdateStart, 1) >= 0;",
-                        "    __atomic_store_n(&audioAheadStop, false, __ATOMIC_RELEASE);\n"
+                        "    __atomic_store_n(&audioAheadStop, true, __ATOMIC_RELEASE);\n"
                         "    audioUpdatePending = sceKernelSignalSema(audioUpdateStart, 1) >= 0;")
-    code = replace_once(code, "    const uint64_t beforeWait = nowNanos();\n    int result = sceKernelWaitSema(audioUpdateDone, 1, NULL);",
-                        "    const uint64_t beforeWait = nowNanos();\n    __atomic_store_n(&audioAheadStop, true, __ATOMIC_RELEASE);\n"
-                        "    int result = sceKernelWaitSema(audioUpdateDone, 1, NULL);")
+    code = replace_once(code, "        __atomic_store_n(&audioJob.audio, nullptr, __ATOMIC_RELEASE);",
+                        "        __atomic_store_n(&audioJob.audio, nullptr, __ATOMIC_RELEASE);\n"
+                        "        __atomic_store_n(&audioAheadStop, true, __ATOMIC_RELEASE);")
     return code
