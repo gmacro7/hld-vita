@@ -3685,6 +3685,8 @@ void hldReportQuietShadowLog(int frame) {
                 if os.environ.get("HLDC_LAZY_STRIPS") == "1":  # off: per-strip reads cost ~100 ms each on the card
                     code = with_lazy_page_strips(code)
                 code = with_foreground_page_reads(code)
+                from packed_pages_source import with_packed_pages
+                code = with_packed_pages(code)
             if options.retained_sprite_program:
                 code = with_retained_sprite_program(code)
             if options.sprite_worker:

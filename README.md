@@ -158,7 +158,8 @@ What each step does:
    - vitaGL
 2. **`prepare_game.py`** finds or downloads the 2016 build and links it as `work/game`. It decompiles the 576
    scripts the port translates (`port/hot-entries-v6.txt`) into `work/decompiled/`, working on a temporary copy of
-   `data.win`. It repacks the texture pages into `work/vita/textures.bin` and `work/vita/pagez/`.
+   `data.win`. It repacks the texture pages into `work/vita/textures.bin` and `work/vita/pagez/`,
+   compresses them into `work/vita/texturez.bin`, and converts the rooms' pictures into `work/vita/layers/`.
 3. **`build.py`** configures and builds the engine, then runs `port/build-hldc-vita.py`. That applies the port's
    engine changes, translates the decompiled scripts to C and links the app.
 4. **`install.py`** uploads your game files, the prepared textures and the speedup marker files to
