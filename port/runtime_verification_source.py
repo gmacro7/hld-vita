@@ -45,7 +45,9 @@ def with_room_phase_timings(code):
     code = replace_once(code, anchor, "        uint64_t roomEndStart = nowNanos();\n" + anchor +
                         "\n        uint64_t roomEndNanos = nowNanos() - roomEndStart;")
     anchor = "        initRoom(runner, newRoomIndex);"
-    code = replace_once(code, anchor, "        uint64_t initStart = nowNanos();\n" + anchor +
+    code = replace_once(code, anchor, "        { extern void hldAudioRest(Runner*) __attribute__((weak)); extern bool hldAudioLoading __attribute__((weak));\n"
+                        "          if (hldAudioRest != nullptr) { hldAudioLoading = true; hldAudioRest(runner); } }\n"
+                        "        uint64_t initStart = nowNanos();\n" + anchor +
                         "\n        uint64_t initNanos = nowNanos() - initStart;")
     anchor = """        Runner_executeEventForAll(runner, EVENT_OTHER, OTHER_ROOM_START);
 

@@ -1700,6 +1700,7 @@ uint64_t hldSpriteAddRead, hldSpriteAddDecode, hldSpriteAddCreate;
 RValue hldTimedSpriteAdd(VMContext* ctx, RValue* args, int32_t argCount) {
     const uint64_t start = nowNanos();
     hldSpriteAddRead = hldSpriteAddDecode = hldSpriteAddCreate = 0;
+    { extern void hldAudioRest(Runner*) __attribute__((weak)); if (hldAudioRest != nullptr) hldAudioRest(ctx->runner); }  // up to 0.6 s
     RValue result = hldLayerSpriteAdd(ctx, args, argCount);
     logInfo("HLD sprite_add ms=%.1f read_ms=%.1f decode_ms=%.1f create_ms=%.1f file=%s\n", (nowNanos() - start) * 1e-6,
             hldSpriteAddRead * 1e-6, hldSpriteAddDecode * 1e-6, hldSpriteAddCreate * 1e-6,
