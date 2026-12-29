@@ -40,7 +40,7 @@ def host():
     system = {"win32": "windows", "darwin": "darwin"}.get(sys.platform, "linux" if sys.platform.startswith("linux") else sys.platform)
     name = f"{system}-{machine}"
     if name not in {t["host"] for t in MANIFEST["tools"]}:
-        raise SystemExit(f"Unsupported computer ({name}): use Windows x64 or macOS (Apple silicon or Intel).")
+        raise SystemExit(f"Unsupported computer ({name}): use Windows x64, macOS (Apple silicon or Intel) or Linux x86_64.")
     return name
 
 
@@ -260,6 +260,8 @@ def install_venv():
 def main():
     if sys.version_info < (3, 12):
         raise SystemExit("Python 3.12 or newer is required.")
+    if " " in str(ROOT):  # vitaGL's makefile takes the include path through CFLAGS, which splits at spaces
+        raise SystemExit(f"Move this folder to a path without spaces (now: {ROOT}).")
     for program in ("git", "cmake", "ninja", "make", "pkg-config"):
         if shutil.which(program) is None:
             raise SystemExit(f"'{program}' is required (macOS: brew install cmake ninja pkg-config).")
